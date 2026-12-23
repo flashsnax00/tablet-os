@@ -1,0 +1,6 @@
+# never publish these
+tools/signing_key.pem
+tools/privacy_denylist.txt
+*.pem
+.DS_Store
+__pycache__/

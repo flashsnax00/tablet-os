@@ -11,6 +11,8 @@ Runs in the background on the Pi and does what the Android app used to:
   * closes the kiosk when asked, leaving the Raspberry Pi desktop
   * reads calendar links (Google, iCloud, Outlook .ics) for the calendar screens, with no Google script needed,
     and opens a small "add a calendar" page on your Wi-Fi only while the QR code is on screen
+  * recipe pages (kit 1.4): fetches a shared recipe's page and serves it sandboxed on port 8739 (local only), so the dashboard can
+    show it under its Timer bar. Only public web addresses; nothing on the home network.
   * music (kit 1.3): reports what phones are playing to "Mutiny" over AirPlay or Bluetooth, takes play/pause/skip and
     volume, opens Bluetooth pairing for 2 minutes, and looks up missing album covers (artist and album name only)
 
@@ -19,7 +21,7 @@ busctl, wpctl, bluetoothctl, bt-agent (bluez-tools) and shairport-sync.
 """
 import base64, hashlib, http.server, json, os, re, shutil, socketserver, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
-VERSION = '1.3'
+VERSION = '1.4'
 HOME = os.path.expanduser(os.environ.get('MUTINY_HOME', '~/mutiny'))
 PORT = int(os.environ.get('MUTINY_PORT', '8737'))
 MANIFEST_URL = os.environ.get('MUTINY_MANIFEST', 'https://flashsnax00.github.io/tablet-os/manifest.json')
@@ -623,6 +625,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'wifi': wifi_status(), 'debug': os.path.exists(DEBUG_FLAG), 'calendarLinks': True, 'pair': pair_status()})
         if path == '/api/wifi/scan':
             return self.send(200, wifi_scan())
+        if path == '/api/recipes/viewer':
+            return self.send(200, {'port': VIEW_PORT})
         if path == '/api/music':
             return self.send(200, music_status())
         if path == '/api/music/art':
@@ -1451,6 +1455,143 @@ def music_art(k):
     return data, ctype
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Recipe pages (kit 1.4)
+# The dashboard shows a shared recipe's website under its Timer bar. Most sites refuse to be shown inside another page,
+# so the helper fetches the page itself and serves it from its own local port (8739, local only), with a <base> pointing back at
+# the real site so pictures and styles load from there. The page runs sandboxed (no access to the dashboard, its
+# settings or this helper), and links inside it open through here too.
+# Only public web addresses are fetched: nothing on the home network or on this Pi.
+# ---------------------------------------------------------------------------------------------------------------------
+import ipaddress, socket
+
+VIEW_PORT = int(os.environ.get('MUTINY_VIEW_PORT', '8739'))   # 8738 is the add-a-calendar page
+VIEW_ALLOW_LOCAL = os.environ.get('MUTINY_VIEW_ALLOW_LOCAL') == '1'   # tests only: lets the test serve a fake site on this machine
+VIEW_MAX = 6_000_000
+VIEW_UA = 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+
+
+def view_url_ok(u):
+    try:
+        p = urllib.parse.urlsplit(u)
+    except ValueError:
+        return False
+    if p.scheme not in ('http', 'https') or not p.hostname or p.username or p.password:
+        return False
+    if VIEW_ALLOW_LOCAL:
+        return True
+    try:
+        infos = socket.getaddrinfo(p.hostname, p.port or (443 if p.scheme == 'https' else 80), proto=socket.IPPROTO_TCP)
+    except (OSError, ValueError):
+        return False
+    return bool(infos) and all(ipaddress.ip_address(i[4][0].split('%')[0]).is_global for i in infos)
+
+
+class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
+    # a redirect to the home network or this Pi is refused, like the first address
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not view_url_ok(newurl):
+            raise urllib.error.HTTPError(newurl, 403, 'redirect to a local address', headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_view_opener = urllib.request.build_opener(_CheckedRedirect)
+
+
+def view_page_html(msg, url=''):
+    site = (urllib.parse.urlsplit(url).hostname or '') if url else ''
+    return ('<!doctype html><meta charset="utf-8"><body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;'
+            'font-family:system-ui,sans-serif;background:#f6f4ef;color:#222;text-align:center"><div style="max-width:640px;padding:24px">'
+            f'<div style="font-size:30px;font-weight:800">{html_escape(msg)}</div>'
+            f'<div style="font-size:18px;color:#666;margin-top:10px">{html_escape(site)}</div></div></body>')
+
+
+def html_escape(s):
+    return str(s).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+
+
+def view_inject(final_url):
+    proxy = f'http://127.0.0.1:{VIEW_PORT}/view?u='
+    # links inside the page open through the helper too; "Jump to recipe" style links just scroll
+    script = ('(function(){var P=%s;'
+              'document.addEventListener("click",function(e){var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(!a)return;'
+              'var h=a.getAttribute("href");if(!h||/^(javascript|mailto|tel|sms):/i.test(h))return;var u;try{u=new URL(h,document.baseURI)}catch(x){return}'
+              'if(!/^https?:$/.test(u.protocol))return;var b=new URL(document.baseURI);e.preventDefault();'
+              'if(u.hash&&u.origin+u.pathname+u.search===b.origin+b.pathname+b.search){var id=decodeURIComponent(u.hash.slice(1));'
+              'var el=document.getElementById(id)||document.getElementsByName(id)[0];if(el)el.scrollIntoView({behavior:"smooth"});return}'
+              'location.href=P+encodeURIComponent(u.href)},true);window.open=function(){return null}})();') % json.dumps(proxy)
+    return f'<base href="{html_escape(final_url)}"><script>{script}</script>'
+
+
+def view_fetch(url):
+    """-> (status, html bytes). Never raises."""
+    if not view_url_ok(url):
+        return 400, view_page_html('This link can’t be opened here', url).encode()
+    req = urllib.request.Request(url, headers={'User-Agent': VIEW_UA, 'Accept': 'text/html,application/xhtml+xml', 'Accept-Language': 'en-US,en;q=0.9'})
+    try:
+        with _view_opener.open(req, timeout=15) as r:
+            final = r.geturl()
+            ctype = r.headers.get('Content-Type', '')
+            data = r.read(VIEW_MAX + 1)
+    except urllib.error.HTTPError as e:
+        msg = 'This site won’t show its page here' if e.code in (401, 403, 429, 503) else f'The site answered with an error ({e.code})'
+        return 200, view_page_html(msg, url).encode()
+    except Exception:
+        return 200, view_page_html('Couldn’t reach this site', url).encode()
+    if 'html' not in ctype.lower():
+        return 200, view_page_html('This link isn’t a web page', url).encode()
+    if len(data) > VIEW_MAX:
+        return 200, view_page_html('This page is too big to show here', url).encode()
+    m = re.search(r'charset=["\']?([\w-]+)', ctype, re.I) or re.search(rb'<meta[^>]+charset=["\']?([\w-]+)', data[:4000], re.I)
+    enc = (m.group(1).decode() if isinstance(m.group(1), bytes) else m.group(1)) if m else 'utf-8'
+    try:
+        text = data.decode(enc, errors='replace')
+    except LookupError:
+        text = data.decode('utf-8', errors='replace')
+    text = re.sub(r'<base\b[^>]*>', '', text, flags=re.I)
+    text = re.sub(r'<meta[^>]+http-equiv=["\']?(content-security-policy|refresh)[^>]*>', '', text, flags=re.I)
+    text = re.sub(r'<meta[^>]+charset=[^>]*>', '', text, flags=re.I)
+    inject = '<meta charset="utf-8">' + view_inject(final)
+    m = re.search(r'<head\b[^>]*>', text, re.I)
+    text = text[:m.end()] + inject + text[m.end():] if m else inject + text
+    return 200, text.encode('utf-8')
+
+
+class ViewHandler(http.server.BaseHTTPRequestHandler):
+    server_version = 'MutinyView/' + VERSION
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        if self.client_address[0] not in ('127.0.0.1', '::1'):
+            return self.reply(403, view_page_html('This Pi only').encode())
+        p = urllib.parse.urlsplit(self.path)
+        if p.path != '/view':
+            return self.reply(404, view_page_html('Not found').encode())
+        url = (urllib.parse.parse_qs(p.query).get('u') or [''])[0]
+        code, body = view_fetch(url)
+        self.reply(code, body)
+
+    def reply(self, code, body):
+        self.send_response(code)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        # sandboxed even if opened on its own; only the dashboard may show it
+        self.send_header('Content-Security-Policy', f'sandbox allow-scripts; frame-ancestors http://127.0.0.1:{PORT} http://localhost:{PORT}')
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def view_server():
+    try:
+        Server(('127.0.0.1', VIEW_PORT), ViewHandler).serve_forever()
+    except OSError as e:
+        log(f'recipe page viewer could not start on port {VIEW_PORT}: {e}')
+
+
 def main():
     os.makedirs(HOME, exist_ok=True)
     load_state()
@@ -1467,6 +1608,7 @@ def main():
     threading.Thread(target=checker, daemon=True).start()
     threading.Thread(target=watch_trial, daemon=True).start()
     threading.Thread(target=cover_worker, daemon=True).start()
+    threading.Thread(target=view_server, daemon=True).start()
     log(f'Mutiny host {VERSION} on http://127.0.0.1:{PORT}, dashboard v{version_of(CURRENT)}')
     Server(('127.0.0.1', PORT), Handler).serve_forever()
 

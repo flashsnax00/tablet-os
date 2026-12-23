@@ -10,6 +10,7 @@
 #   3. makes the Pi sign in by itself and open the dashboard full-screen at boot
 #   4. keeps the screen from going blank
 #   5. puts a "Mutiny OS" icon on the desktop and in the menu, to start the dashboard again after leaving it
+#   (kit 1.4 adds the recipe page viewer: nothing to install, it is part of mutiny_host.py)
 #   6. music (kit 1.3): phones can play to "Mutiny" with AirPlay (Shairport Sync) or Bluetooth (BlueZ + PipeWire)
 # Running it again updates the host and keeps your settings.
 set -euo pipefail

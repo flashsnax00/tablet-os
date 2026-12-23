@@ -1,9 +1,9 @@
 {
-  "version": 124,
-  "file": "dashboard-124.html",
-  "sha256": "dee7074312dc6b1b7329515041b7da4edcbced49b3f6111379cc30ea0bb1e93a",
+  "version": 125,
+  "file": "dashboard-125.html",
+  "sha256": "d9f1a7503f570a27a3377e549f4bf361041b28d02f281ebe5b4f12f5f04b3569",
   "size": 10283367,
-  "sig": "MEUCIQDK7asRd7LJlyh11BJPDHWgVsGuGRE1ZXIz8V6ZlpUnmgIgKMzCQ2R/qm7Iiklrekw6vO+shcke0VG2TpFDPQToLpc=",
-  "notes": "v124: privacy clean-up; TODAY on next-game cards",
-  "published": "2026-12-23T19:21:14Z"
+  "sig": "MEUCIH0vzb/ZG60GBjD+T3PyVUl6DvScKqO+io79OcsvRZ2EAiEAqimBqSCEp0V300Z91P3+TTv1uTb+41968OJ4zhcAMdE=",
+  "notes": "v125: source reorganised, no visible change",
+  "published": "2026-12-23T19:34:57Z"
 }

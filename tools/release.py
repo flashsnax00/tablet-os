@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Publish a new dashboard version.
 
-  python3 tools/release.py ~/Downloads/skylight-dashboard-v83.html "What changed"
+  python3 tools/release.py incoming/skylight-dashboard-v127.html "What changed"
+  python3 tools/release.py ~/Downloads/skylight-dashboard-v127.html "What changed"
+
+A new build usually arrives unsigned in incoming/ (git pull first). incoming/ is outside docs/, so the
+website never serves it, and the tablet ignores anything unsigned anyway.
 
 It:
   1. runs the privacy check (tools/privacy_check.py): stops if the file holds anything personal or secret
@@ -10,6 +14,7 @@ It:
   4. signs it with tools/signing_key.pem and writes docs/manifest.json
   5. checks the signature with tools/public_key.txt, the same check the tablet does
   6. keeps only the newest 2 versions in docs/ (older ones are deleted)
+  7. if the file came from incoming/, deletes it there (it now lives in docs/)
 
 Then commit and push. The tablet picks it up on its next update check, or straight away from Settings → App & updates → Check for updates now.
 
@@ -75,6 +80,13 @@ open(os.path.join(site, '.nojekyll'), 'w').close()
 olds = sorted(glob.glob(os.path.join(site, 'dashboard-*.html')), key=lambda p: int(re.search(r'-(\d+)\.html$', p).group(1)))
 for p in olds[:-KEEP]:
     os.remove(p)
+
+# a build that came from incoming/ has been published: clear it from there
+incoming = os.path.join(root, 'incoming')
+if os.path.dirname(os.path.abspath(src)) == incoming:
+    os.remove(src)
+    if not os.listdir(incoming):
+        os.rmdir(incoming)
 
 
 print(f'Published v{version} ({len(data) / 1e6:.1f} MB), signed and checked.')

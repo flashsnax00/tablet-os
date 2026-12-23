@@ -10,6 +10,7 @@
 #   3. makes the Pi sign in by itself and open the dashboard full-screen at boot
 #   4. keeps the screen from going blank
 #   5. puts a "Mutiny OS" icon on the desktop and in the menu, to start the dashboard again after leaving it
+#   6. music (kit 1.3): phones can play to "Mutiny" with AirPlay (Shairport Sync) or Bluetooth (BlueZ + PipeWire)
 # Running it again updates the host and keeps your settings.
 set -euo pipefail
 
@@ -18,17 +19,17 @@ M="$HOME/mutiny"
 [ "$(id -u)" -ne 0 ] || { echo "Run this as your normal user, not with sudo."; exit 1; }
 mkdir -p "$M"
 
-echo "1/5  Downloading the Mutiny host"
+echo "1/6  Downloading the Mutiny host"
 curl -fsSL "$BASE/mutiny_host.py" -o "$M/mutiny_host.py"
 curl -fsSL "$BASE/mutiny-kiosk.sh" -o "$M/mutiny-kiosk.sh"
 curl -fsSL "$BASE/public_key.txt" -o "$M/public_key.txt"
 chmod +x "$M/mutiny-kiosk.sh"
 { echo "-----BEGIN PUBLIC KEY-----"; fold -w 64 "$M/public_key.txt"; echo; echo "-----END PUBLIC KEY-----"; } | sed '/^$/d' > "$M/public_key.pem"
 
-echo "2/5  Getting the newest dashboard (checked against your signing key)"
+echo "2/6  Getting the newest dashboard (checked against your signing key)"
 python3 "$M/mutiny_host.py" --install-latest
 
-echo "3/5  Starting the host at every boot"
+echo "3/6  Starting the host at every boot"
 mkdir -p "$HOME/.config/systemd/user"
 cat > "$HOME/.config/systemd/user/mutiny-host.service" <<EOF
 [Unit]
@@ -48,7 +49,58 @@ systemctl --user daemon-reload
 systemctl --user enable --now mutiny-host.service
 systemctl --user restart mutiny-host.service
 
-echo "4/5  Opening the dashboard at boot"
+echo "4/6  Music: AirPlay and Bluetooth as “Mutiny”"
+sudo apt-get update -qq || true
+sudo apt-get install -y -qq shairport-sync bluez bluez-tools libspa-0.2-bluetooth pipewire-pulse wireplumber >/dev/null \
+  || echo "  (couldn't install the music packages: check the internet connection and run this again)"
+sudo usermod -aG bluetooth "$USER" || true
+if command -v shairport-sync >/dev/null; then
+  # the package starts its own system-wide AirPlay service; Mutiny runs it in your desktop session instead,
+  # so the sound goes through PipeWire like everything else (HDMI now, the HiFiBerry board when it's fitted)
+  sudo systemctl disable --now shairport-sync 2>/dev/null || true
+  HELP=$(shairport-sync -h 2>&1 || true)
+  BACKEND=alsa
+  for b in pipewire pulseaudio pa; do
+    if printf '%s\n' "$HELP" | grep -qw "$b"; then BACKEND=$b; break; fi
+  done
+  cat > "$M/shairport-sync.conf" <<CONF
+// Mutiny OS AirPlay receiver (written by install.sh; running the installer again rewrites it)
+general = {
+  name = "Mutiny";
+  output_backend = "$BACKEND";
+  mpris_service_bus = "session";   // the Mutiny host reads what's playing here
+};
+metadata = {
+  enabled = "yes";
+  include_cover_art = "yes";
+  cover_art_cache_directory = "/tmp/shairport-sync/.cache/coverart";
+};
+CONF
+  cat > "$HOME/.config/systemd/user/mutiny-airplay.service" <<UNIT
+[Unit]
+Description=Mutiny OS AirPlay receiver ("Mutiny")
+After=pipewire.service pipewire-pulse.service
+
+[Service]
+ExecStart=/usr/bin/shairport-sync -c $M/shairport-sync.conf
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+UNIT
+  systemctl --user daemon-reload
+  systemctl --user enable --now mutiny-airplay.service || echo "  (AirPlay didn't start: it will try again at the next boot)"
+  echo "  AirPlay: shows up as “Mutiny” ($BACKEND audio, $(shairport-sync -V 2>/dev/null))"
+fi
+if command -v bluetoothctl >/dev/null; then
+  bluetoothctl system-alias Mutiny >/dev/null 2>&1 || true
+  bluetoothctl discoverable off >/dev/null 2>&1 || true
+  echo "  Bluetooth: named “Mutiny”; pair a phone from Settings → Music → Pair a phone"
+fi
+systemctl --user restart mutiny-host.service || true
+
+echo "5/6  Opening the dashboard at boot"
 LAUNCH="$M/mutiny-kiosk.sh --boot"
 # labwc (current Raspberry Pi OS): a user autostart file replaces the system one, so start from a copy of it
 if [ -e /etc/xdg/labwc/autostart ] || [ -d "$HOME/.config/labwc" ]; then
@@ -74,7 +126,7 @@ if [ -e /etc/xdg/lxsession/LXDE-pi/autostart ]; then
   grep -q "mutiny-kiosk.sh" "$HOME/.config/lxsession/LXDE-pi/autostart" || echo "@$LAUNCH" >> "$HOME/.config/lxsession/LXDE-pi/autostart"
 fi
 
-echo "5/5  Desktop sign-in, screen always on, and the Mutiny OS icon"
+echo "6/6  Desktop sign-in, screen always on, and the Mutiny OS icon"
 if command -v raspi-config >/dev/null; then
   sudo raspi-config nonint do_boot_behaviour B4 || echo "  (couldn't set automatic desktop sign-in: set it in Raspberry Pi Configuration)"
   sudo raspi-config nonint do_blanking 1 || echo "  (couldn't turn off screen blanking: turn it off in Raspberry Pi Configuration → Display)"

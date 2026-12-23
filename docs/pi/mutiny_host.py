@@ -11,12 +11,15 @@ Runs in the background on the Pi and does what the Android app used to:
   * closes the kiosk when asked, leaving the Raspberry Pi desktop
   * reads calendar links (Google, iCloud, Outlook .ics) for the calendar screens, with no Google script needed,
     and opens a small "add a calendar" page on your Wi-Fi only while the QR code is on screen
+  * music (kit 1.3): reports what phones are playing to "Mutiny" over AirPlay or Bluetooth, takes play/pause/skip and
+    volume, opens Bluetooth pairing for 2 minutes, and looks up missing album covers (artist and album name only)
 
-Only Python's standard library and the openssl and nmcli commands, which come with Raspberry Pi OS.
+Only Python's standard library and commands that come with Raspberry Pi OS or the installer: openssl, nmcli,
+busctl, wpctl, bluetoothctl, bt-agent (bluez-tools) and shairport-sync.
 """
 import base64, hashlib, http.server, json, os, re, shutil, socketserver, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
-VERSION = '1.2'
+VERSION = '1.3'
 HOME = os.path.expanduser(os.environ.get('MUTINY_HOME', '~/mutiny'))
 PORT = int(os.environ.get('MUTINY_PORT', '8737'))
 MANIFEST_URL = os.environ.get('MUTINY_MANIFEST', 'https://flashsnax00.github.io/tablet-os/manifest.json')
@@ -620,6 +623,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'wifi': wifi_status(), 'debug': os.path.exists(DEBUG_FLAG), 'calendarLinks': True, 'pair': pair_status()})
         if path == '/api/wifi/scan':
             return self.send(200, wifi_scan())
+        if path == '/api/music':
+            return self.send(200, music_status())
+        if path == '/api/music/art':
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            data, ctype = music_art((q.get('k') or [''])[0])
+            return self.send(200, data, ctype) if data else self.send(404, {'error': 'no cover'})
         if path == '/api/calendars':
             with cal_lock:
                 return self.send(200, {'calendars': [cal_meta(c) for c in cals]})
@@ -680,6 +689,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, start_pair())
         if path == '/api/pair/stop':
             return self.send(200, stop_pair())
+        if path == '/api/music/control':
+            return self.send(200, music_control(str(b.get('action', ''))))
+        if path == '/api/music/volume':
+            return self.send(200, music_set_volume(b.get('value')))
+        if path == '/api/music/pair':
+            return self.send(200, music_pair(bool(b.get('on'))))
+        if path == '/api/music/forget':
+            return self.send(200, music_forget(b.get('mac')))
+        if path == '/api/music/airplay':
+            return self.send(200, music_airplay(bool(b.get('on'))))
+        if path == '/api/music/test':
+            return self.send(200, music_test())
+        if path == '/api/music/settings':
+            return self.send(200, music_settings(b))
         if path == '/api/exit':
             self.send(200, {'ok': True})
             threading.Timer(0.5, exit_kiosk).start()
@@ -1017,10 +1040,422 @@ def checker():
         time.sleep(CHECK_EVERY)
 
 
+# ---- music: phones play to this Pi as "Mutiny" over AirPlay (Shairport Sync) or Bluetooth (BlueZ + PipeWire) ----
+# What is playing comes from D-Bus, read with the busctl command (part of systemd):
+#   AirPlay   -> Shairport Sync's MPRIS interface on the session bus (org.mpris.MediaPlayer2.ShairportSync)
+#   Bluetooth -> BlueZ's MediaPlayer1 objects on the system bus (the phone's track, play state and position)
+# Volume and the speaker name come from PipeWire's wpctl. Pairing opens for 2 minutes with bt-agent (bluez-tools).
+# Covers that Bluetooth doesn't send are looked up on MusicBrainz / Cover Art Archive (artist + album only), kept in ~/mutiny/covers.
+MUSIC_FILE = os.path.join(HOME, 'music.json')
+COVERS_DIR = os.path.join(HOME, 'covers')
+COVER_INDEX = os.path.join(COVERS_DIR, 'index.json')
+AIRPLAY_UNIT = 'mutiny-airplay.service'
+SPS = 'org.mpris.MediaPlayer2.ShairportSync'
+MPRIS_PATH = '/org/mpris/MediaPlayer2'
+ART_DIRS = ('/tmp/shairport-sync/', '/tmp/shairport-sync-', COVERS_DIR + '/')   # the only places cover art is served from
+MB_UA = f'MutinyOS/{VERSION} ( https://github.com/flashsnax00/tablet-os )'
+PAIR_SECONDS_BT = 120
+MAC_RE = re.compile(r'^[0-9A-F]{2}(:[0-9A-F]{2}){5}$')
+
+music_cfg = {'coverLookup': True}
+music_lock = threading.Lock()
+pairing_bt = {'until': 0, 'proc': None}
+art_keys = {}                  # short key -> file path, for /api/music/art?k=
+cover_index = {}               # "artist|album" -> {'file': name or '', 'at': time}
+cover_queue = []
+cover_fail = {}               # "artist|album" -> time of a failed lookup (no retry for 10 minutes)
+cover_wake = threading.Event()
+last_bt = {'now': None}        # the last Bluetooth track seen, so a paused phone keeps its card
+_mcache = {'at': 0, 'data': None}
+
+
+def music_load():
+    try:
+        music_cfg.update(json.load(open(MUSIC_FILE)))
+    except Exception:
+        pass
+    try:
+        cover_index.update(json.load(open(COVER_INDEX)))
+    except Exception:
+        pass
+
+
+def music_save():
+    tmp = MUSIC_FILE + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(music_cfg, f)
+    os.replace(tmp, MUSIC_FILE)
+
+
+def sh(args, timeout=4):
+    """Run a command; (exit code, stdout). Missing commands and timeouts come back as failures, never exceptions."""
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return 127, ''
+
+
+def _bus(user):
+    # tests point these at private buses; on the Pi they are the normal session (user) and system buses
+    addr = os.environ.get('MUTINY_SESSION_BUS' if user else 'MUTINY_SYSTEM_BUS')
+    return [f'--address={addr}'] if addr else (['--user'] if user else [])
+
+
+def uv(x):
+    """busctl --json values come wrapped as {"type": t, "data": d}; unwrap them all the way down."""
+    if isinstance(x, dict):
+        if set(x) == {'type', 'data'}:
+            return uv(x['data'])
+        return {k: uv(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [uv(v) for v in x]
+    return x
+
+
+def busctl(user, *args, timeout=3):
+    code, out = sh(['busctl', *_bus(user), '--json=short', *args], timeout)
+    if code != 0 or not out.strip():
+        return None
+    try:
+        return uv(json.loads(out.splitlines()[0]))
+    except ValueError:
+        return None
+
+
+def art_key(path):
+    k = hashlib.sha1(path.encode()).hexdigest()[:16]
+    if len(art_keys) > 300:
+        art_keys.clear()
+    art_keys[k] = path
+    return f'/api/music/art?k={k}'
+
+
+def airplay_installed():
+    return bool(shutil.which('shairport-sync')) and os.path.exists(os.path.expanduser(f'~/.config/systemd/user/{AIRPLAY_UNIT}'))
+
+
+def airplay_on():
+    return sh(['systemctl', '--user', 'is-active', AIRPLAY_UNIT])[1].strip() == 'active'
+
+
+_sps_v = {'v': None}
+def airplay_controls():
+    # pause / skip reach the phone only on classic AirPlay; a Shairport Sync built for AirPlay 2 can't send them back
+    if _sps_v['v'] is None:
+        _sps_v['v'] = sh(['shairport-sync', '-V'])[1]
+    return 'AirPlay2' not in _sps_v['v']
+
+
+def airplay_now():
+    status = busctl(True, 'get-property', SPS, MPRIS_PATH, 'org.mpris.MediaPlayer2.Player', 'PlaybackStatus')
+    if status not in ('Playing', 'Paused'):
+        return None
+    meta = busctl(True, 'get-property', SPS, MPRIS_PATH, 'org.mpris.MediaPlayer2.Player', 'Metadata') or {}
+    pos = busctl(True, 'get-property', SPS, MPRIS_PATH, 'org.mpris.MediaPlayer2.Player', 'Position')
+    artist = meta.get('xesam:artist')
+    art = str(meta.get('mpris:artUrl') or '')
+    path = urllib.parse.unquote(art[7:]) if art.startswith('file://') else ''
+    now = {'source': 'airplay', 'device': '', 'title': str(meta.get('xesam:title') or ''),
+           'artist': ', '.join(artist) if isinstance(artist, list) else str(artist or ''), 'album': str(meta.get('xesam:album') or ''),
+           'durationMs': int(meta['mpris:length']) // 1000 if meta.get('mpris:length') else None,
+           'positionMs': int(pos) // 1000 if isinstance(pos, (int, float)) and pos >= 0 else None,
+           'status': 'playing' if status == 'Playing' else 'paused', 'controls': airplay_controls(), 'art': '', 'artSource': ''}
+    if path and os.path.isfile(path) and path.startswith(ART_DIRS):
+        now['art'], now['artSource'] = art_key(path), 'phone'
+    if now['positionMs'] is None:
+        now['durationMs'] = None    # without a position the progress bar would be wrong, so leave it off
+    return now
+
+
+def bt_objects():
+    r = busctl(False, 'call', 'org.bluez', '/', 'org.freedesktop.DBus.ObjectManager', 'GetManagedObjects', timeout=4)
+    return r[0] if isinstance(r, list) and r and isinstance(r[0], dict) else None
+
+
+def bt_state(objs):
+    """Adapter present?, paired phones, and the phone that's playing (or paused) with its player path."""
+    if objs is None:
+        return False, [], None
+    adapter = any('org.bluez.Adapter1' in ifs for ifs in objs.values())
+    paired, best = [], None
+    for path, ifs in objs.items():
+        d = ifs.get('org.bluez.Device1')
+        if d and d.get('Paired'):
+            paired.append({'mac': d.get('Address', ''), 'name': d.get('Alias') or d.get('Name') or d.get('Address', ''), 'connected': bool(d.get('Connected')), 'trusted': bool(d.get('Trusted'))})
+        p = ifs.get('org.bluez.MediaPlayer1')
+        if p and p.get('Status') in ('playing', 'paused'):
+            dev = objs.get(p.get('Device') or path.rsplit('/', 1)[0], {}).get('org.bluez.Device1', {})
+            t = p.get('Track') or {}
+            now = {'source': 'bluetooth', 'device': dev.get('Alias') or dev.get('Name') or 'Phone', 'title': str(t.get('Title') or ''),
+                   'artist': str(t.get('Artist') or ''), 'album': str(t.get('Album') or ''),
+                   'durationMs': int(t['Duration']) if t.get('Duration') else None, 'positionMs': int(p['Position']) if p.get('Position') is not None else None,
+                   'status': p['Status'], 'controls': True, 'art': '', 'artSource': '', '_player': path}
+            if best is None or (now['status'] == 'playing' and best['status'] != 'playing'):
+                best = now
+    return adapter, paired, best
+
+
+def bt_cover(now):
+    key = f"{now['artist'].strip().lower()}|{(now['album'] or now['title']).strip().lower()}"
+    if not now['artist'] or key.endswith('|'):
+        return
+    hit = cover_index.get(key)
+    if hit and hit.get('file'):
+        p = os.path.join(COVERS_DIR, hit['file'])
+        if os.path.isfile(p):
+            now['art'], now['artSource'] = art_key(p), 'musicbrainz'
+            return
+    if time.time() - cover_fail.get(key, 0) < 600:
+        return
+    if music_cfg.get('coverLookup') and (not hit or time.time() - hit.get('at', 0) > 7 * 86400):
+        with music_lock:
+            if key not in [q[0] for q in cover_queue]:
+                cover_queue.append((key, now['artist'], now['album'], now['title']))
+        cover_wake.set()
+
+
+def volume_now():
+    code, out = sh(['wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@'])
+    m = re.search(r'Volume:\s*([\d.]+)', out) if code == 0 else None
+    return round(min(1.0, float(m.group(1))) * 100) if m else None
+
+
+def output_name():
+    code, out = sh(['wpctl', 'inspect', '@DEFAULT_AUDIO_SINK@'])
+    m = re.search(r'node\.description\s*=\s*"([^"]*)"', out) if code == 0 else None
+    name = m.group(1) if m else ''
+    if re.search(r'hifiberry', name, re.I):
+        return 'HiFiBerry speakers'
+    if re.search(r'hdmi', name, re.I):
+        return 'Monitor (HDMI)'
+    return name or 'No speakers found'
+
+
+def music_status(force=False):
+    if not force and _mcache['data'] and time.time() - _mcache['at'] < 0.8:
+        return _mcache['data']
+    objs = bt_objects()
+    bt_ok, paired, bt_now = bt_state(objs)
+    if bt_now:
+        bt_cover(bt_now)
+        last_bt['now'] = bt_now
+    ap_now = airplay_now() if shutil.which('shairport-sync') else None
+    now = next((n for n in (bt_now, ap_now) if n and n['status'] == 'playing'), None) or ap_now or bt_now
+    if now:
+        now = {k: v for k, v in now.items() if not k.startswith('_')}
+    data = {'available': {'airplay': airplay_installed(), 'bluetooth': bt_ok, 'airplayControls': airplay_controls() if shutil.which('shairport-sync') else None},
+            'airplayOn': airplay_on() if airplay_installed() else False, 'now': now, 'volume': volume_now(), 'output': output_name(),
+            'pairing': {'active': pairing_bt['until'] > time.time(), 'endsAt': int(pairing_bt['until'] * 1000) if pairing_bt['until'] > time.time() else 0},
+            'paired': [{k: d[k] for k in ('mac', 'name', 'connected')} for d in paired], 'coverLookup': bool(music_cfg.get('coverLookup'))}
+    _mcache.update(at=time.time(), data=data)
+    return data
+
+
+def music_control(action):
+    if action not in ('play', 'pause', 'next', 'previous'):
+        return {'ok': False, 'error': 'unknown action'}
+    st = music_status(force=True)
+    now = st.get('now')
+    if not now:
+        return {'ok': False, 'error': 'nothing playing'}
+    if now['source'] == 'bluetooth':
+        _, _, bt_now = bt_state(bt_objects())
+        if not bt_now:
+            return {'ok': False, 'error': 'the phone went away'}
+        method = {'play': 'Play', 'pause': 'Pause', 'next': 'Next', 'previous': 'Previous'}[action]
+        ok = sh(['busctl', *_bus(False), 'call', 'org.bluez', bt_now['_player'], 'org.bluez.MediaPlayer1', method])[0] == 0
+    else:
+        method = {'play': 'Play', 'pause': 'Pause', 'next': 'Next', 'previous': 'Previous'}[action]
+        ok = sh(['busctl', *_bus(True), 'call', SPS, MPRIS_PATH, 'org.mpris.MediaPlayer2.Player', method])[0] == 0
+    _mcache['at'] = 0
+    return {'ok': ok}
+
+
+def music_set_volume(v):
+    try:
+        v = max(0, min(100, int(v)))
+    except (TypeError, ValueError):
+        return {'ok': False}
+    ok = sh(['wpctl', 'set-volume', '@DEFAULT_AUDIO_SINK@', f'{v / 100:.2f}'])[0] == 0
+    _mcache['at'] = 0
+    return {'ok': ok, 'volume': v}
+
+
+def _bt(*cmd):
+    return sh(['bluetoothctl', *cmd], timeout=6)[0] == 0
+
+
+def music_pair(on):
+    if on:
+        stop_bt_pairing()
+        _bt('system-alias', 'Mutiny')
+        _bt('pairable', 'on')
+        _bt('discoverable-timeout', str(PAIR_SECONDS_BT))
+        _bt('discoverable', 'on')
+        try:
+            # bt-agent accepts the phone's pairing request without a PIN (a speaker has no screen to show one)
+            pairing_bt['proc'] = subprocess.Popen(['bt-agent', '-c', 'NoInputNoOutput'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pairing_bt['proc'] = None
+        pairing_bt['until'] = time.time() + PAIR_SECONDS_BT
+        threading.Thread(target=_pair_watch, daemon=True).start()
+        log('Bluetooth pairing open for 2 minutes')
+    else:
+        stop_bt_pairing()
+    _mcache['at'] = 0
+    return {'ok': True, 'pairing': pairing_bt['until'] > time.time()}
+
+
+def _trust_new():
+    # a phone that has paired is trusted, so it can reconnect later without the pairing window
+    _, paired, _ = bt_state(bt_objects())
+    for d in paired:
+        if not d.get('trusted') and MAC_RE.match(d['mac'] or ''):
+            _bt('trust', d['mac'])
+
+
+def _pair_watch():
+    while pairing_bt['until'] > time.time():
+        _trust_new()
+        time.sleep(3)
+    stop_bt_pairing()
+
+
+def stop_bt_pairing():
+    p = pairing_bt.get('proc')
+    if p and p.poll() is None:
+        p.terminate()
+    pairing_bt['proc'] = None
+    if pairing_bt['until']:
+        _trust_new()
+        _bt('discoverable', 'off')
+        _bt('pairable', 'off')
+    pairing_bt['until'] = 0
+
+
+def music_forget(mac):
+    mac = str(mac or '').upper()
+    if not MAC_RE.match(mac):
+        return {'ok': False, 'error': 'not a Bluetooth address'}
+    ok = _bt('remove', mac)
+    _mcache['at'] = 0
+    return {'ok': ok}
+
+
+def music_airplay(on):
+    if not airplay_installed():
+        return {'ok': False, 'error': 'AirPlay is not installed: run the Pi installer again'}
+    ok = sh(['systemctl', '--user', 'enable' if on else 'disable', '--now', AIRPLAY_UNIT], timeout=15)[0] == 0
+    _mcache['at'] = 0
+    return {'ok': ok}
+
+
+def music_test():
+    # a short two-note chime, made here (no sound files), on whatever speakers are the default
+    import math, struct, wave
+    path = os.path.join(HOME, 'test-sound.wav')
+    rate, frames = 44100, bytearray()
+    for f, dur in ((660, 0.35), (880, 0.55)):
+        for i in range(int(rate * dur)):
+            env = min(1, i / 400) * math.exp(-3.2 * i / (rate * dur))
+            frames += struct.pack('<h', int(9000 * env * math.sin(2 * math.pi * f * i / rate)))
+    with wave.open(path, 'wb') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(bytes(frames))
+    for player in ('pw-play', 'paplay', 'aplay'):
+        if shutil.which(player):
+            subprocess.Popen([player, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {'ok': True, 'player': player}
+    return {'ok': False, 'error': 'no audio player found'}
+
+
+def music_settings(b):
+    if 'coverLookup' in b:
+        music_cfg['coverLookup'] = bool(b['coverLookup'])
+        music_save()
+    _mcache['at'] = 0
+    return {'ok': True, 'coverLookup': music_cfg['coverLookup']}
+
+
+def _mb_get(url, last=[0.0]):
+    wait = 1.1 - (time.time() - last[0])     # MusicBrainz asks for at most one request a second
+    if wait > 0:
+        time.sleep(wait)
+    last[0] = time.time()
+    req = urllib.request.Request(url, headers={'User-Agent': MB_UA, 'Accept': 'application/json'})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return r.read()
+
+
+def _lucene(s):
+    return re.sub(r'["\\]', ' ', s).strip()
+
+
+def cover_lookup(artist, album, title):
+    """MusicBrainz release ids for this artist + album (or song), best first; then the first front cover found."""
+    if album:
+        q = f'release:"{_lucene(album)}" AND artist:"{_lucene(artist)}"'
+        d = json.loads(_mb_get('https://musicbrainz.org/ws/2/release/?' + urllib.parse.urlencode({'query': q, 'fmt': 'json', 'limit': '5'})))
+        ids = [r['id'] for r in d.get('releases', []) if int(r.get('score', 0)) >= 85]
+    else:
+        q = f'recording:"{_lucene(title)}" AND artist:"{_lucene(artist)}"'
+        d = json.loads(_mb_get('https://musicbrainz.org/ws/2/recording/?' + urllib.parse.urlencode({'query': q, 'fmt': 'json', 'limit': '3'})))
+        ids = [rel['id'] for rec in d.get('recordings', []) if int(rec.get('score', 0)) >= 85 for rel in rec.get('releases', [])]
+    for rid in ids[:3]:
+        try:
+            return _mb_get(f'https://coverartarchive.org/release/{rid}/front-500')
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+    return None
+
+
+def cover_worker():
+    while True:
+        cover_wake.wait(60)
+        cover_wake.clear()
+        while True:
+            with music_lock:
+                if not cover_queue:
+                    break
+                key, artist, album, title = cover_queue.pop(0)
+            if not music_cfg.get('coverLookup'):
+                continue
+            name = ''
+            try:
+                img = cover_lookup(artist, album, title)
+                if img:
+                    os.makedirs(COVERS_DIR, exist_ok=True)
+                    name = hashlib.sha1(key.encode()).hexdigest()[:20] + '.jpg'
+                    with open(os.path.join(COVERS_DIR, name), 'wb') as f:
+                        f.write(img)
+            except Exception as e:
+                log('cover lookup failed:', str(e)[:120])
+                cover_fail[key] = time.time()   # try again in 10 minutes, not on every poll
+                continue
+            cover_index[key] = {'file': name, 'at': time.time()}
+            os.makedirs(COVERS_DIR, exist_ok=True)
+            with open(COVER_INDEX + '.tmp', 'w') as f:
+                json.dump(cover_index, f)
+            os.replace(COVER_INDEX + '.tmp', COVER_INDEX)
+            _mcache['at'] = 0
+
+
+def music_art(k):
+    p = art_keys.get(str(k))
+    if not p or not p.startswith(ART_DIRS) or not os.path.isfile(p):
+        return None, None
+    with open(p, 'rb') as f:
+        data = f.read()
+    ctype = 'image/png' if data[:4] == b'\x89PNG' else 'image/jpeg'
+    return data, ctype
+
+
 def main():
     os.makedirs(HOME, exist_ok=True)
     load_state()
     load_cals()
+    music_load()
     if '--install-latest' in sys.argv:   # used once by the installer: fetch and check the newest version, then exit
         check_for_update()
         if state['ready'] and apply_update():
@@ -1031,6 +1466,7 @@ def main():
         sys.exit(state['error'] or 'Could not install the dashboard')
     threading.Thread(target=checker, daemon=True).start()
     threading.Thread(target=watch_trial, daemon=True).start()
+    threading.Thread(target=cover_worker, daemon=True).start()
     log(f'Mutiny host {VERSION} on http://127.0.0.1:{PORT}, dashboard v{version_of(CURRENT)}')
     Server(('127.0.0.1', PORT), Handler).serve_forever()
 

@@ -1,9 +1,9 @@
 {
-  "version": 129,
-  "file": "dashboard-129.html",
-  "sha256": "e678011b43c12d689e112229ee2873d8ae9bafe86f6a1bd99e1415a99457d841",
-  "size": 11780657,
-  "sig": "MEYCIQDGdWaTFJpsrecLh9TJdEH0FozmyWTLogncOvK06ic69AIhAOecCqwhAZvF2h2YZY4OyhDhhPRqmKTzVohKQrNfucpr",
-  "notes": "Winter Classic and All-Star screens; Primetime NFL, Thanksgiving and Christmas; Bell 407, TBM 700",
-  "published": "2026-12-26T00:39:24Z"
+  "version": 130,
+  "file": "dashboard-130.html",
+  "sha256": "4b68c9df8c688a5ed82b44663f9d3feb8412a31649196aaa0a545f6064858924",
+  "size": 11832564,
+  "sig": "MEQCIBjlGWyXRccfQXx9zP8zzNLszdMM2iLLR+to1plkJCQ+AiBRjbX7WGfAKaoQLVz5pQ8o8BSEc1h4rsfTp6X5m31QrQ==",
+  "notes": "Citation Latitude picture, surf alert row fix, refresh after sleep, Wi-Fi icon alignment",
+  "published": "2026-12-26T05:43:51Z"
 }

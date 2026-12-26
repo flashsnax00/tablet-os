@@ -1,9 +1,9 @@
 {
-  "version": 127,
-  "file": "dashboard-127.html",
-  "sha256": "300da19613e4e26153d3e854e98c790f46cfbf803b0c802e2914e84f8bfd53c9",
-  "size": 10351078,
-  "sig": "MEUCIQDYH6OaJDfurTDs2mmSsH2NXUTzKJsJiZPUKTyWNx36ewIgAhpP6j/5zCvBvRcF6Cjbh9jbZsAkmZgcby0is3Ik+J0=",
-  "notes": "v127: Recipes and kitchen timer; Pi kit 1.4",
-  "published": "2026-12-23T20:41:55Z"
+  "version": 129,
+  "file": "dashboard-129.html",
+  "sha256": "e678011b43c12d689e112229ee2873d8ae9bafe86f6a1bd99e1415a99457d841",
+  "size": 11780657,
+  "sig": "MEYCIQDGdWaTFJpsrecLh9TJdEH0FozmyWTLogncOvK06ic69AIhAOecCqwhAZvF2h2YZY4OyhDhhPRqmKTzVohKQrNfucpr",
+  "notes": "Winter Classic and All-Star screens; Primetime NFL, Thanksgiving and Christmas; Bell 407, TBM 700",
+  "published": "2026-12-26T00:39:24Z"
 }

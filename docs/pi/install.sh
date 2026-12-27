@@ -12,6 +12,8 @@
 #   5. puts a "Mutiny OS" icon on the desktop and in the menu, to start the dashboard again after leaving it
 #   (kit 1.4 adds the recipe page viewer: nothing to install, it is part of mutiny_host.py)
 #   6. music (kit 1.3): phones can play to "Mutiny" with AirPlay (Shairport Sync) or Bluetooth (BlueZ + PipeWire)
+#   7. thermostats (kit 1.5): Node.js (from nodejs.org, checked against its published checksum) and the open-source matter.js
+#      server (Apache-2.0) in ~/mutiny, running on this Pi only (127.0.0.1:5580), to control thermostats over the home Wi-Fi (Matter)
 # Running it again updates the host and keeps your settings.
 set -euo pipefail
 
@@ -98,6 +100,47 @@ if command -v bluetoothctl >/dev/null; then
   bluetoothctl system-alias Mutiny >/dev/null 2>&1 || true
   bluetoothctl discoverable off >/dev/null 2>&1 || true
   echo "  Bluetooth: named “Mutiny”; pair a phone from Settings → Music → Pair a phone"
+fi
+echo "     Thermostats: Node.js and the Matter server (this takes a few minutes the first time)"
+NODE_DIR="$M/node"
+MATTER_VERSION="1.6.2"
+if ! "$NODE_DIR/bin/node" -v 2>/dev/null | grep -qE '^v(2[2-9]|[3-9][0-9])\.'; then
+  case "$(uname -m)" in aarch64|arm64) NARCH=arm64 ;; armv7l) NARCH=armv7l ;; x86_64) NARCH=x64 ;; *) NARCH="" ;; esac
+  if [ -n "$NARCH" ] && SUMS=$(curl -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt); then
+    FILE=$(echo "$SUMS" | grep -oE "node-v[0-9.]+-linux-$NARCH\.tar\.xz" | head -1)
+    TMPD=$(mktemp -d)
+    if [ -n "$FILE" ] && curl -fsSL "https://nodejs.org/dist/latest-v24.x/$FILE" -o "$TMPD/$FILE" \
+       && (cd "$TMPD" && echo "$SUMS" | grep " $FILE\$" | sha256sum -c - >/dev/null); then
+      rm -rf "$NODE_DIR"; mkdir -p "$NODE_DIR"
+      tar -xJf "$TMPD/$FILE" -C "$NODE_DIR" --strip-components=1
+    else
+      echo "  (couldn't download Node.js: thermostats won't work until you run this again)"
+    fi
+    rm -rf "$TMPD"
+  else
+    echo "  (this Pi's processor isn't one Node.js supports: thermostats won't work)"
+  fi
+fi
+if [ -x "$NODE_DIR/bin/node" ]; then
+  mkdir -p "$M/matter" "$M/matter-data"
+  PATH="$NODE_DIR/bin:$PATH" "$NODE_DIR/bin/npm" install --prefix "$M/matter" "matter-server@$MATTER_VERSION" --omit=dev --no-audit --no-fund --loglevel=error >/dev/null \
+    || echo "  (couldn't install the Matter server: run this again later)"
+  cat > "$HOME/.config/systemd/user/mutiny-matter.service" <<UNIT
+[Unit]
+Description=Mutiny OS thermostats (matter.js server, this Pi only)
+After=network-online.target
+
+[Service]
+ExecStart=$NODE_DIR/bin/node $M/matter/node_modules/matter-server/dist/esm/bin.js --storage-path $M/matter-data --listen-address 127.0.0.1 --port 5580 --default-fabric-label Mutiny --disable-ota
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+UNIT
+  systemctl --user daemon-reload
+  systemctl --user enable --now mutiny-matter.service || echo "  (the Matter server didn't start: it will try again at the next boot)"
+  echo "  Thermostats: Matter server $MATTER_VERSION on this Pi only (Node.js $("$NODE_DIR/bin/node" -v))"
 fi
 systemctl --user restart mutiny-host.service || true
 

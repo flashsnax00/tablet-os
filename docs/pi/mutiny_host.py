@@ -13,6 +13,8 @@ Runs in the background on the Pi and does what the Android app used to:
     and opens a small "add a calendar" page on your Wi-Fi only while the QR code is on screen
   * recipe pages (kit 1.4): fetches a shared recipe's page and serves it sandboxed on port 8739 (local only), so the dashboard can
     show it under its Timer bar. Only public web addresses; nothing on the home network.
+  * thermostats (kit 1.5): talks to the matter.js server on this Pi (127.0.0.1:5580) to read and change thermostats over
+    the home Wi-Fi (Matter), and pairs one from an 11-digit code
   * music (kit 1.3): reports what phones are playing to "Mutiny" over AirPlay or Bluetooth, takes play/pause/skip and
     volume, opens Bluetooth pairing for 2 minutes, and looks up missing album covers (artist and album name only)
 
@@ -21,7 +23,7 @@ busctl, wpctl, bluetoothctl, bt-agent (bluez-tools) and shairport-sync.
 """
 import base64, hashlib, http.server, json, os, re, shutil, socketserver, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
-VERSION = '1.4'
+VERSION = '1.5'
 HOME = os.path.expanduser(os.environ.get('MUTINY_HOME', '~/mutiny'))
 PORT = int(os.environ.get('MUTINY_PORT', '8737'))
 MANIFEST_URL = os.environ.get('MUTINY_MANIFEST', 'https://flashsnax00.github.io/tablet-os/manifest.json')
@@ -629,6 +631,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, {'port': VIEW_PORT})
         if path == '/api/music':
             return self.send(200, music_status())
+        if path == '/api/thermostats':
+            return self.send(200, thermo_list())
         if path == '/api/music/art':
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             data, ctype = music_art((q.get('k') or [''])[0])
@@ -693,6 +697,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, start_pair())
         if path == '/api/pair/stop':
             return self.send(200, stop_pair())
+        if path == '/api/thermostats/set':
+            return self.send(200, thermo_set(b.get('id'), str(b.get('field', '')), b.get('value')))
+        if path == '/api/thermostats/pair':
+            return self.send(200, thermo_pair(b.get('code', ''), b.get('name', '')))
+        if path == '/api/thermostats/rename':
+            return self.send(200, thermo_rename(b.get('id'), b.get('name')))
+        if path == '/api/thermostats/remove':
+            return self.send(200, thermo_remove(b.get('id')))
         if path == '/api/music/control':
             return self.send(200, music_control(str(b.get('action', ''))))
         if path == '/api/music/volume':
@@ -1456,6 +1468,368 @@ def music_art(k):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Thermostats (kit 1.5)
+# Control goes over the home Wi-Fi with Matter. The installer adds the open-source matter.js server (Apache-2.0), which runs
+# on this Pi at 127.0.0.1:5580 (local only) and does the Matter part. This helper talks to it over its WebSocket API and
+# gives the dashboard a short, plain list of thermostats, and takes its changes (set temperature, mode, fan, preset).
+# Pairing: the user gets a one-time 11-digit code from the app they already use (Google Home, Apple Home or the maker's app)
+# and types it on the dashboard; the thermostat then answers both. Nothing here touches a company's cloud.
+# Names the user gives are kept on this Pi in thermostats.json.
+# ---------------------------------------------------------------------------------------------------------------------
+import secrets, struct
+
+MATTER_HOST = os.environ.get('MUTINY_MATTER_HOST', '127.0.0.1')
+MATTER_PORT = int(os.environ.get('MUTINY_MATTER_PORT', '5580'))
+THERMO_FILE = os.path.join(HOME, 'thermostats.json')
+THERMO_MAX = 4
+
+mt_lock = threading.Lock()
+mt = {'connected': False, 'error': '', 'nodes': {}, 'sock': None, 'waiters': {}, 'pair': {'busy': False, 'error': '', 'done': 0, 'id': ''}}
+thermo_names = {}          # "node:endpoint" -> name the user gave
+thermo_order = []          # ids in the order they were added
+
+
+def thermo_load():
+    global thermo_names, thermo_order
+    try:
+        d = json.load(open(THERMO_FILE))
+        thermo_names, thermo_order = dict(d.get('names') or {}), list(d.get('order') or [])
+    except Exception:
+        pass
+
+
+def thermo_save():
+    tmp = THERMO_FILE + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump({'names': thermo_names, 'order': thermo_order}, f)
+    os.replace(tmp, THERMO_FILE)
+
+
+# ---- a small WebSocket client (only Python's standard library is used on the Pi) ----
+class MiniWS:
+    def __init__(self, host, port, path='/ws', timeout=10):
+        self.s = socket.create_connection((host, port), timeout=timeout)
+        key = base64.b64encode(secrets.token_bytes(16)).decode()
+        self.s.sendall((f'GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                        f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
+        head = b''
+        while b'\r\n\r\n' not in head:
+            chunk = self.s.recv(4096)
+            if not chunk:
+                raise OSError('closed during handshake')
+            head += chunk
+        head, self.buf = head.split(b'\r\n\r\n', 1)
+        accept = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+        if b' 101 ' not in head.split(b'\r\n')[0] or accept.encode() not in head:
+            raise OSError('not a WebSocket server')
+        self.s.settimeout(None)
+        self.wlock = threading.Lock()
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.s.recv(65536)
+            if not chunk:
+                raise OSError('closed')
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _send_frame(self, op, data):
+        mask = secrets.token_bytes(4)
+        n = len(data)
+        hdr = bytes([0x80 | op]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack('!H', n) if n < 65536 else bytes([0x80 | 127]) + struct.pack('!Q', n))
+        with self.wlock:
+            self.s.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def send(self, text):
+        self._send_frame(0x1, text.encode())
+
+    def recv(self):
+        """The next text message (pings are answered here)."""
+        parts = []
+        while True:
+            b1, b2 = self._read(2)
+            op, n = b1 & 0x0F, b2 & 0x7F
+            if n == 126:
+                n = struct.unpack('!H', self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack('!Q', self._read(8))[0]
+            mask = self._read(4) if b2 & 0x80 else None
+            data = self._read(n)
+            if mask:
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            if op == 0x9:
+                self._send_frame(0xA, data)
+                continue
+            if op == 0xA:
+                continue
+            if op == 0x8:
+                raise OSError('closed by server')
+            parts.append(data)
+            if b1 & 0x80:
+                return b''.join(parts).decode('utf-8', 'replace')
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+def mt_call(command, timeout=20, **args):
+    """Send a command to the Matter server and wait for its answer: (ok, result or error text)."""
+    with mt_lock:
+        ws = mt['sock']
+        if not ws or not mt['connected']:
+            return False, 'The thermostat service on this Pi isn’t running'
+        mid = secrets.token_hex(8)
+        ev = threading.Event()
+        mt['waiters'][mid] = [ev, None]
+    try:
+        ws.send(json.dumps({'message_id': mid, 'command': command, 'args': args}))
+    except OSError as e:
+        mt['waiters'].pop(mid, None)
+        return False, str(e)
+    if not ev.wait(timeout):
+        mt['waiters'].pop(mid, None)
+        return False, 'No answer from the thermostat service'
+    _, msg = mt['waiters'].pop(mid)
+    if 'error_code' in msg:
+        return False, msg.get('details') or f'error {msg["error_code"]}'
+    return True, msg.get('result')
+
+
+def mt_reader():
+    """Keeps a connection to the Matter server and a copy of every node's attributes, updated as they change."""
+    wait = 2
+    while True:
+        try:
+            ws = MiniWS(MATTER_HOST, MATTER_PORT)
+            info = json.loads(ws.recv())                       # the server sends its info first
+            with mt_lock:
+                mt['sock'], mt['connected'], mt['error'] = ws, True, ''
+            mid = secrets.token_hex(8)
+            ws.send(json.dumps({'message_id': mid, 'command': 'start_listening'}))
+            log(f'thermostats: Matter server connected (schema {info.get("schema_version")})')
+            wait = 2
+            while True:
+                msg = json.loads(ws.recv())
+                if msg.get('message_id') == mid and 'result' in msg:
+                    with mt_lock:
+                        mt['nodes'] = {str(n['node_id']): n for n in (msg['result'] or [])}
+                    continue
+                if 'message_id' in msg:
+                    w = mt['waiters'].get(msg['message_id'])
+                    if w:
+                        w[1] = msg
+                        w[0].set()
+                    continue
+                ev, data = msg.get('event'), msg.get('data')
+                with mt_lock:
+                    if ev in ('node_added', 'node_updated') and isinstance(data, dict):
+                        mt['nodes'][str(data['node_id'])] = data
+                    elif ev == 'node_removed':
+                        mt['nodes'].pop(str(data), None)
+                    elif ev == 'attribute_updated' and isinstance(data, list) and len(data) == 3:
+                        n = mt['nodes'].get(str(data[0]))
+                        if n is not None:
+                            n.setdefault('attributes', {})[data[1]] = data[2]
+                    elif ev == 'node_available' or ev == 'node_unavailable':
+                        n = mt['nodes'].get(str(data))
+                        if n is not None:
+                            n['available'] = ev == 'node_available'
+        except (OSError, ValueError) as e:
+            with mt_lock:
+                was = mt['connected']
+                mt['connected'], mt['sock'], mt['error'] = False, None, str(e)
+                for w in mt['waiters'].values():
+                    w[1] = {'error_code': -1, 'details': 'The thermostat service restarted'}
+                    w[0].set()
+            if was:
+                log(f'thermostats: Matter server connection lost: {e}')
+            time.sleep(wait)
+            wait = min(wait * 2, 60)
+
+
+# ---- turning Matter attributes into a plain thermostat ----
+TH, FAN, HUM, BASIC = 513, 514, 1029, 40
+SCENARIOS = {1: 'Home', 2: 'Away', 3: 'Sleep', 4: 'Wake', 5: 'Vacation', 6: 'Going to sleep'}
+
+
+def _field(struct_, key, idx):
+    """A struct field from the Matter server, which may key fields by name or by number."""
+    if not isinstance(struct_, dict):
+        return None
+    for k in (key, key[0].upper() + key[1:], str(idx)):
+        if k in struct_:
+            return struct_[k]
+    return None
+
+
+def thermo_from_node(node):
+    out = []
+    a = node.get('attributes') or {}
+    eps = sorted({int(k.split('/')[0]) for k in a if k.split('/')[1:2] == [str(TH)]})
+    for ep in eps:
+        g = lambda attr, cl=TH, e=ep: a.get(f'{e}/{cl}/{attr}')
+        fm = g(65532) or 0
+        seq = g(27)
+        heat_ok = bool(fm & 0x1) and seq not in (0, 1)
+        cool_ok = bool(fm & 0x2) and seq not in (2, 3)
+        if not fm and seq is None:
+            heat_ok = cool_ok = True
+        modes = (['heat'] if heat_ok else []) + (['cool'] if cool_ok else []) + (['heatcool'] if fm & 0x20 and heat_ok and cool_ok else []) + ['off']
+        sm = g(28)
+        mode = {0: 'off', 1: 'heatcool', 3: 'cool', 4: 'heat', 5: 'heat'}.get(sm, 'other')
+        rs = g(41)
+        running = 'heating' if (rs or 0) & 0x9 else 'cooling' if (rs or 0) & 0x12 else 'fan' if (rs or 0) & 0x4 else 'idle'
+        if rs is None:                                         # no running state: guess from the temperatures
+            t, h, c = g(0), g(18), g(17)
+            running = 'heating' if mode in ('heat', 'heatcool') and t is not None and h is not None and t < h - 30 else \
+                      'cooling' if mode in ('cool', 'heatcool') and t is not None and c is not None and t > c + 30 else 'idle'
+        hum = next((v for k, v in a.items() if k.endswith(f'/{HUM}/0') and v is not None), None)
+        fan = None
+        if f'{ep}/{FAN}/0' in a:
+            fmode, fseq = a.get(f'{ep}/{FAN}/0'), a.get(f'{ep}/{FAN}/1')
+            if fseq in (2, 3, 4, 6) or fseq is None:           # sequences that include Auto
+                fan = {'mode': {5: 'auto', 0: 'auto'}.get(fmode, 'on'), 'options': ['auto', 'on']}
+        presets = []
+        for p in (g(80) or []):
+            handle, scen, name = _field(p, 'presetHandle', 0), _field(p, 'presetScenario', 1), _field(p, 'name', 2)
+            if handle is not None:
+                presets.append({'handle': handle, 'scenario': scen, 'name': (name or SCENARIOS.get(scen) or 'Preset')})
+        nid = str(node['node_id'])
+        tid = f'{nid}:{ep}'
+        label = a.get(f'0/{BASIC}/5') or ''
+        out.append({
+            'id': tid, 'name': thermo_names.get(tid) or label or a.get(f'0/{BASIC}/3') or 'Thermostat',
+            'vendor': a.get(f'0/{BASIC}/1') or '', 'product': a.get(f'0/{BASIC}/3') or '',
+            'available': bool(node.get('available', True)),
+            'tempC': None if g(0) is None else g(0) / 100, 'heatC': None if g(18) is None else g(18) / 100, 'coolC': None if g(17) is None else g(17) / 100,
+            'limits': {k: (None if g(v) is None else g(v) / 100) for k, v in (('heatMin', 21), ('heatMax', 22), ('coolMin', 23), ('coolMax', 24))},
+            'deadbandC': None if g(25) is None else g(25) / 10,
+            'modes': modes, 'mode': mode, 'running': running,
+            'humidity': None if hum is None else round(hum / 100), 'fan': fan,
+            'presets': presets, 'activePreset': g(78) if presets else None,
+        })
+    return out
+
+
+def thermo_list():
+    with mt_lock:   # copies, so the reader thread can keep updating while we look
+        nodes = [dict(n, attributes=dict(n.get('attributes') or {})) for n in mt['nodes'].values()]
+        st = {'running': mt['connected'], 'error': '' if mt['connected'] else mt['error'], 'pair': dict(mt['pair'])}
+    items = [t for n in sorted(nodes, key=lambda n: int(n['node_id'])) for t in thermo_from_node(n)]
+    new_ids = [t['id'] for t in items if t['id'] not in thermo_order]   # paired before Mutiny kept an order: they go after the others
+    if new_ids:
+        thermo_order.extend(new_ids)
+        thermo_save()
+    rank = {t: i for i, t in enumerate(thermo_order)}
+    items.sort(key=lambda t: (rank.get(t['id'], 999), t['id']))
+    return {**st, 'thermostats': items[:THERMO_MAX], 'max': THERMO_MAX}
+
+
+def _ep(tid):
+    try:
+        nid, ep = str(tid).split(':')
+        return int(nid), int(ep)
+    except ValueError:
+        return None, None
+
+
+def thermo_set(tid, field, value):
+    nid, ep = _ep(tid)
+    if nid is None:
+        return {'ok': False, 'error': 'Unknown thermostat'}
+    try:
+        if field in ('heat', 'cool'):
+            c = round(float(value) * 100)
+            if not -1000 <= c <= 5000:
+                raise ValueError
+            ok, r = mt_call('write_attribute', node_id=nid, attribute_path=f'{ep}/{TH}/{18 if field == "heat" else 17}', value=c)
+        elif field == 'mode':
+            sm = {'off': 0, 'heatcool': 1, 'cool': 3, 'heat': 4}[value]
+            ok, r = mt_call('write_attribute', node_id=nid, attribute_path=f'{ep}/{TH}/28', value=sm)
+        elif field == 'fan':
+            ok, r = mt_call('write_attribute', node_id=nid, attribute_path=f'{ep}/{FAN}/0', value={'auto': 5, 'on': 4}[value])
+        elif field == 'preset':
+            ok, r = mt_call('device_command', node_id=nid, endpoint_id=ep, cluster_id=TH, command_name='SetActivePresetRequest', payload={'presetHandle': value})
+        else:
+            return {'ok': False, 'error': 'Unknown setting'}
+    except (KeyError, ValueError, TypeError):
+        return {'ok': False, 'error': 'That value isn’t allowed'}
+    if ok and isinstance(r, list) and r and isinstance(r[0], dict) and r[0].get('Status') not in (None, 0):
+        ok, r = False, f'The thermostat said no (status {r[0].get("Status")})'
+    return {'ok': True} if ok else {'ok': False, 'error': str(r)}
+
+
+def thermo_pair(code, name):
+    code = re.sub(r'\D', '', str(code))
+    if len(code) not in (11, 21):
+        return {'ok': False, 'error': 'The code has 11 digits'}
+    with mt_lock:
+        if mt['pair']['busy']:
+            return {'ok': False, 'error': 'Already connecting one'}
+        if len([1 for n in mt['nodes'].values() for _ in thermo_from_node(n)]) >= THERMO_MAX:
+            return {'ok': False, 'error': f'Mutiny shows up to {THERMO_MAX} thermostats'}
+        mt['pair'] = {'busy': True, 'error': '', 'done': 0, 'id': ''}
+    name = re.sub(r'\s+', ' ', str(name or ''))[:24].strip()
+
+    def run():
+        ok, r = mt_call('commission_with_code', timeout=180, code=code, network_only=True)
+        pair = {'busy': False, 'error': '', 'done': int(time.time()), 'id': ''}
+        if ok and isinstance(r, dict):
+            with mt_lock:
+                mt['nodes'][str(r['node_id'])] = r
+            ts = thermo_from_node(r)
+            if not ts:
+                pair['error'] = 'That device isn’t a thermostat'
+                mt_call('remove_node', node_id=r['node_id'])
+            else:
+                for t in ts:
+                    if t['id'] not in thermo_order:
+                        thermo_order.append(t['id'])
+                if name:
+                    thermo_names[ts[0]['id']] = name
+                thermo_save()
+                pair['id'] = ts[0]['id']
+                log(f'thermostats: connected {ts[0]["vendor"]} {ts[0]["product"]}')
+        else:
+            pair['error'] = 'Couldn’t connect. Check the code is new (they last 15 minutes) and the thermostat is on this Wi-Fi.'
+            log(f'thermostats: pairing failed: {r}')
+        with mt_lock:
+            mt['pair'] = pair
+    threading.Thread(target=run, daemon=True).start()
+    return {'ok': True}
+
+
+def thermo_rename(tid, name):
+    name = re.sub(r'\s+', ' ', str(name or ''))[:24].strip()
+    if not name:
+        return {'ok': False, 'error': 'Give it a name'}
+    thermo_names[str(tid)] = name
+    thermo_save()
+    return {'ok': True}
+
+
+def thermo_remove(tid):
+    nid, ep = _ep(tid)
+    if nid is None:
+        return {'ok': False, 'error': 'Unknown thermostat'}
+    ok, r = mt_call('remove_node', timeout=60, node_id=nid)    # takes Mutiny off the thermostat; your own app keeps it
+    if not ok:
+        with mt_lock:
+            gone = str(nid) not in mt['nodes']
+        if not gone:
+            return {'ok': False, 'error': str(r)}
+    for t in [t for t in thermo_order if t.startswith(f'{nid}:')]:
+        thermo_order.remove(t)
+        thermo_names.pop(t, None)
+    thermo_save()
+    return {'ok': True}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # Recipe pages (kit 1.4)
 # The dashboard shows a shared recipe's website under its Timer bar. Most sites refuse to be shown inside another page,
 # so the helper fetches the page itself and serves it from its own local port (8739, local only), with a <base> pointing back at
@@ -1597,6 +1971,7 @@ def main():
     load_state()
     load_cals()
     music_load()
+    thermo_load()
     if '--install-latest' in sys.argv:   # used once by the installer: fetch and check the newest version, then exit
         check_for_update()
         if state['ready'] and apply_update():
@@ -1609,6 +1984,7 @@ def main():
     threading.Thread(target=watch_trial, daemon=True).start()
     threading.Thread(target=cover_worker, daemon=True).start()
     threading.Thread(target=view_server, daemon=True).start()
+    threading.Thread(target=mt_reader, daemon=True).start()
     log(f'Mutiny host {VERSION} on http://127.0.0.1:{PORT}, dashboard v{version_of(CURRENT)}')
     Server(('127.0.0.1', PORT), Handler).serve_forever()
 

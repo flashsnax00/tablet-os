@@ -1,9 +1,9 @@
 {
-  "version": 130,
-  "file": "dashboard-130.html",
-  "sha256": "4b68c9df8c688a5ed82b44663f9d3feb8412a31649196aaa0a545f6064858924",
-  "size": 11832564,
-  "sig": "MEQCIBjlGWyXRccfQXx9zP8zzNLszdMM2iLLR+to1plkJCQ+AiBRjbX7WGfAKaoQLVz5pQ8o8BSEc1h4rsfTp6X5m31QrQ==",
-  "notes": "Citation Latitude picture, surf alert row fix, refresh after sleep, Wi-Fi icon alignment",
-  "published": "2026-12-26T05:43:51Z"
+  "version": 131,
+  "file": "dashboard-131.html",
+  "sha256": "4e6c130c4cf12b4d3822217b1eed6a4b52b52e2b26a12204183ee04e61607663",
+  "size": 11988645,
+  "sig": "MEUCIEz115Jy861/2grbiy30vK92tkpugOiSprDxBANAU/WIAiEApFbWyOn2nRfkoc++f2zKHf7lS7ud72vsBY2DZvWPTfg=",
+  "notes": "Thermostats; FedEx 777F, Qatar A350-1000, China Southern 777-300ER",
+  "published": "2026-12-27T15:33:00Z"
 }

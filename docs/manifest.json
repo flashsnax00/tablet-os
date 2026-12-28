@@ -1,9 +1,9 @@
 {
-  "version": 133,
-  "file": "dashboard-133.html",
-  "sha256": "65f3227d97fa621f23449f3cf889110978547b58c2367fc2f78957e9e1d952ea",
-  "size": 11989044,
-  "sig": "MEYCIQCe9OW+9SEWvtyCKd0/ECxS06243+RbYYyV81NN6l7IGQIhAOTnJfAk4/KTqBtP5Az5i9h4+yUE5xSmsmNWzGmFIHji",
-  "notes": "Beach & Surf spacing; sunrise/sunset icons on Current weather",
-  "published": "2026-12-27T23:43:06Z"
+  "version": 135,
+  "file": "dashboard-135.html",
+  "sha256": "db32dcc521f17b378cfd8cd79b0fd142b0d6d1dce265da1ce6762f00ef8aa983",
+  "size": 12061676,
+  "sig": "MEYCIQCznUTMLQ+J42RVMG+C+C0TgOL+58kv0EkBC+/VCDnsWAIhANFjHTxW+bMMYB1GMG5MCqgmMlGszRXamg7tzGv7RE5a",
+  "notes": "Your own weather station; data providers; bowls through bowl season; G150",
+  "published": "2026-12-28T05:08:48Z"
 }

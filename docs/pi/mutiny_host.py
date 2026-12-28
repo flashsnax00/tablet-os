@@ -15,6 +15,8 @@ Runs in the background on the Pi and does what the Android app used to:
     show it under its Timer bar. Only public web addresses; nothing on the home network.
   * thermostats (kit 1.5): talks to the matter.js server on this Pi (127.0.0.1:5580) to read and change thermostats over
     the home Wi-Fi (Matter), and pairs one from an 11-digit code
+  * weather station (kit 1.6): reads your own Ecowitt or Davis WeatherLink Live station on the home Wi-Fi (its local
+    connection, no account or key) and finds one on the Pi's own network
   * music (kit 1.3): reports what phones are playing to "Mutiny" over AirPlay or Bluetooth, takes play/pause/skip and
     volume, opens Bluetooth pairing for 2 minutes, and looks up missing album covers (artist and album name only)
 
@@ -23,7 +25,7 @@ busctl, wpctl, bluetoothctl, bt-agent (bluez-tools) and shairport-sync.
 """
 import base64, hashlib, http.server, json, os, re, shutil, socketserver, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
-VERSION = '1.5'
+VERSION = '1.6'
 HOME = os.path.expanduser(os.environ.get('MUTINY_HOME', '~/mutiny'))
 PORT = int(os.environ.get('MUTINY_PORT', '8737'))
 MANIFEST_URL = os.environ.get('MUTINY_MANIFEST', 'https://flashsnax00.github.io/tablet-os/manifest.json')
@@ -633,6 +635,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, music_status())
         if path == '/api/thermostats':
             return self.send(200, thermo_list())
+        if path in ('/api/station', '/api/station/find'):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            brand = (q.get('brand') or [''])[0]
+            if path == '/api/station/find':
+                return self.send(200, station_find(brand))
+            return self.send(200, station_read(brand, (q.get('host') or [''])[0]))
         if path == '/api/music/art':
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             data, ctype = music_art((q.get('k') or [''])[0])
@@ -1827,6 +1835,179 @@ def thermo_remove(tid):
         thermo_names.pop(t, None)
     thermo_save()
     return {'ok': True}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Weather station (kit 1.6)
+# Your own Ecowitt or Davis WeatherLink Live station, read over the home Wi-Fi with no account or key:
+#   Ecowitt gateways and Wi-Fi consoles answer GET http://<ip>/get_livedata_info
+#   a Davis WeatherLink Live answers GET http://<ip>/v1/current_conditions
+# The dashboard says which station (brand + address, kept in its settings) and gets back a plain reading.
+# Only addresses on the home network are asked. "Find" asks every address on the Pi's own Wi-Fi (a /24).
+# ---------------------------------------------------------------------------------------------------------------------
+import concurrent.futures, ipaddress, socket
+
+STATION_PATHS = {'ecowitt': '/get_livedata_info', 'davis': '/v1/current_conditions'}
+STATION_PORT = int(os.environ.get('MUTINY_STATION_PORT', '80'))          # tests use another port
+STATION_TEST_SUBNET = os.environ.get('MUTINY_STATION_SUBNET', '')        # tests: e.g. '127.0.0'
+
+
+def station_host_ok(host):
+    try:
+        ip = ipaddress.ip_address(str(host).strip())
+    except ValueError:
+        return False
+    if ip.version != 4:
+        return False
+    if ip.is_loopback:
+        return bool(STATION_TEST_SUBNET) and str(ip).startswith(STATION_TEST_SUBNET + '.')
+    return ip.is_private and not ip.is_unspecified and not ip.is_multicast
+
+
+def _num(s):
+    m = re.search(r'-?\d+(?:\.\d+)?', str(s if s is not None else ''))
+    return float(m.group()) if m else None
+
+
+def _f(v, unit):
+    """a temperature in the station's unit -> °F"""
+    if v is None:
+        return None
+    return v * 9 / 5 + 32 if 'C' in str(unit or '').upper() else v
+
+
+def _mph(v, unit):
+    """a wind speed in the station's unit -> mph"""
+    if v is None:
+        return None
+    u = str(unit or '').lower().replace(' ', '')
+    if 'km/h' in u or 'kmh' in u or 'kph' in u:
+        return v * 0.621371
+    if 'm/s' in u:
+        return v * 2.23694
+    if 'knot' in u or 'kn' in u or 'kt' in u:
+        return v * 1.15078
+    if 'ft/s' in u:
+        return v * 0.681818
+    return v   # mph
+
+
+def _r(v):
+    return None if v is None else int(round(v))
+
+
+def ecowitt_reading(j):
+    items = {str(x.get('id', '')).lower(): x for x in (j.get('common_list') or []) if isinstance(x, dict)}
+    def temp(i):
+        x = items.get(i)
+        if not x:
+            return None
+        return _f(_num(x.get('val')), x.get('unit') or x.get('val'))
+    def speed(i):
+        x = items.get(i)
+        if not x:
+            return None
+        return _mph(_num(x.get('val')), (x.get('unit') or '') + ' ' + str(x.get('val') or ''))
+    hum = items.get('0x07')
+    obs = {'tempF': _r(temp('0x02')), 'humidity': _r(_num(hum.get('val'))) if hum else None, 'dewF': _r(temp('0x03')),
+           'windMph': _r(speed('0x0b')), 'gustMph': _r(speed('0x0c')),
+           'windDeg': _r(_num((items.get('0x0a') or {}).get('val'))), 'windChillF': None, 'heatIndexF': None}
+    if obs['tempF'] is None:
+        raise ValueError('no outdoor temperature in the answer')
+    return obs
+
+
+def davis_reading(j):
+    data = (j or {}).get('data') or {}
+    iss = next((c for c in data.get('conditions') or [] if isinstance(c, dict) and c.get('data_structure_type') == 1 and c.get('temp') is not None), None)
+    if not iss:
+        raise ValueError('no outdoor sensor (ISS) in the answer')
+    pick = lambda *ks: next((iss.get(k) for k in ks if isinstance(iss.get(k), (int, float))), None)
+    obs = {'tempF': _r(pick('temp')), 'humidity': _r(pick('hum')), 'dewF': _r(pick('dew_point')),
+           'windMph': _r(pick('wind_speed_avg_last_1_min', 'wind_speed_last')), 'gustMph': _r(pick('wind_speed_hi_last_10_min', 'wind_speed_hi_last_2_min')),
+           'windDeg': _r(pick('wind_dir_scalar_avg_last_1_min', 'wind_dir_last')), 'windChillF': _r(pick('wind_chill')), 'heatIndexF': _r(pick('heat_index'))}
+    ts = data.get('ts')
+    return obs, (dt.datetime.fromtimestamp(ts, dt.timezone.utc) if isinstance(ts, (int, float)) and ts > 0 else None)
+
+
+def _station_get(host, path, timeout):
+    with urllib.request.urlopen(f'http://{host}:{STATION_PORT}{path}', timeout=timeout) as r:
+        return json.loads(r.read(200_000) or b'{}')
+
+
+def station_model(brand, host):
+    if brand == 'davis':
+        return 'Davis WeatherLink Live'
+    try:   # newer Ecowitt firmware says its model here, e.g. "Version: GW2000A_V3.1.1"
+        v = _station_get(host, '/get_version', 2)
+        m = re.search(r'\b((?:GW|HP|WN|WS)\d{3,4}[A-Z]?)', json.dumps(v))
+        if m:
+            return 'Ecowitt ' + m.group(1)
+    except Exception:
+        pass
+    return 'Ecowitt gateway'
+
+
+def station_read(brand, host, timeout=5):
+    if brand not in STATION_PATHS:
+        return {'ok': False, 'error': 'Unknown station type'}
+    if not station_host_ok(host):
+        return {'ok': False, 'error': 'That isn’t an address on your home network'}
+    try:
+        j = _station_get(host, STATION_PATHS[brand], timeout)
+        if brand == 'ecowitt':
+            obs, at = ecowitt_reading(j), None
+        else:
+            obs, at = davis_reading(j)
+        at = at or dt.datetime.now(dt.timezone.utc)
+        return {'ok': True, 'at': at.isoformat().replace('+00:00', 'Z'), 'obs': obs}
+    except urllib.error.HTTPError:
+        return {'ok': False, 'error': f'Something answered at that address, but it isn’t {"an Ecowitt" if brand == "ecowitt" else "a WeatherLink Live"}'}
+    except (urllib.error.URLError, socket.timeout, OSError):
+        return {'ok': False, 'error': 'The station didn’t answer'}
+    except (ValueError, KeyError, TypeError) as e:
+        return {'ok': False, 'error': f'The station answered, but not as expected ({e})'}
+
+
+def _own_prefixes():
+    if STATION_TEST_SUBNET:
+        return [STATION_TEST_SUBNET]
+    out = set()
+    try:
+        ips = subprocess.run(['hostname', '-I'], capture_output=True, text=True, timeout=5).stdout.split()
+    except Exception:
+        ips = []
+    for ip in ips:
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if a.version == 4 and a.is_private and not a.is_loopback:
+            out.add('.'.join(ip.split('.')[:3]))
+    return sorted(out)
+
+
+def station_find(brand):
+    """every station of this type on the Pi's own network(s)"""
+    if brand not in STATION_PATHS:
+        return {'ok': False, 'error': 'Unknown station type', 'found': []}
+    prefixes = _own_prefixes()
+    if not prefixes:
+        return {'ok': False, 'error': 'The Pi isn’t on a home network right now', 'found': []}
+    hosts = [f'{p}.{i}' for p in prefixes for i in range(1, 255)]
+
+    def probe(h):
+        try:
+            j = _station_get(h, STATION_PATHS[brand], 1.2)
+            obs = ecowitt_reading(j) if brand == 'ecowitt' else davis_reading(j)[0]
+            return {'host': h, 'tempF': obs.get('tempF')}
+        except Exception:
+            return None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
+        found = [r for r in ex.map(probe, hosts) if r]
+    for f in found:
+        f['model'] = station_model(brand, f['host'])
+    return {'ok': True, 'found': found}
 
 
 # ---------------------------------------------------------------------------------------------------------------------

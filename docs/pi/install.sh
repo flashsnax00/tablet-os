@@ -12,6 +12,7 @@
 #   5. puts a "Mutiny OS" icon on the desktop and in the menu, to start the dashboard again after leaving it
 #   (kit 1.4 adds the recipe page viewer: nothing to install, it is part of mutiny_host.py)
 #   6. music (kit 1.3): phones can play to "Mutiny" with AirPlay (Shairport Sync) or Bluetooth (BlueZ + PipeWire)
+#   (kit 1.6 adds the weather station reader: nothing to install, it is part of mutiny_host.py)
 #   7. thermostats (kit 1.5): Node.js (from nodejs.org, checked against its published checksum) and the open-source matter.js
 #      server (Apache-2.0) in ~/mutiny, running on this Pi only (127.0.0.1:5580), to control thermostats over the home Wi-Fi (Matter)
 # Running it again updates the host and keeps your settings.

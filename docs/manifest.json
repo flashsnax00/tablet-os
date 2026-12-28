@@ -1,9 +1,9 @@
 {
-  "version": 137,
-  "file": "dashboard-137.html",
-  "sha256": "51c8252b45fd5626faa9100e6e539a58192f57a596f25c45cd4e767de2265725",
-  "size": 12067559,
-  "sig": "MEUCIDwjNk2f5IbKenhQcUi8F4otBHF0JurskzVaC4kCJXzKAiEA+iwZXwmv5CmtO+MdGI6NZ+KfER/Y/ckzTPbqJrO+r0k=",
-  "notes": "Bigger team logos; soccer scorers kept",
-  "published": "2026-12-28T16:01:19Z"
+  "version": 138,
+  "file": "dashboard-138.html",
+  "sha256": "68b26d77aa633593efa29c543add3e85e15a1c99176516e4d0981523f78efdbb",
+  "size": 12103410,
+  "sig": "MEUCIQCwQgljJoBl7Tkjer8SkkGa2BgLj5t10SHpaYlmicTsUQIgaRKwnLcsiEv5gmRufdd7hRrayOXBzILd6v2y0dQLdjc=",
+  "notes": "To Do: lists per person, repeats, Siri via the Mutiny task Shortcut",
+  "published": "2026-12-28T18:12:30Z"
 }

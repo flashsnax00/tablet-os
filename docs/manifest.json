@@ -1,9 +1,9 @@
 {
-  "version": 135,
-  "file": "dashboard-135.html",
-  "sha256": "db32dcc521f17b378cfd8cd79b0fd142b0d6d1dce265da1ce6762f00ef8aa983",
-  "size": 12061676,
-  "sig": "MEYCIQCznUTMLQ+J42RVMG+C+C0TgOL+58kv0EkBC+/VCDnsWAIhANFjHTxW+bMMYB1GMG5MCqgmMlGszRXamg7tzGv7RE5a",
-  "notes": "Your own weather station; data providers; bowls through bowl season; G150",
-  "published": "2026-12-28T05:08:48Z"
+  "version": 136,
+  "file": "dashboard-136.html",
+  "sha256": "a436af8b6ea927be946a235e95d345d002c42002db4b2f8a347d9d92b8f99b30",
+  "size": 12061256,
+  "sig": "MEUCIQCF31onUeP+O4MCkkzc+6LA4MLdO+SdaXXa6quqV7LC4gIgX50p5T9sdDxpV5VDUcyj86v/pCIj2xD0ljLJTHP/ySQ=",
+  "notes": "7-day schedule: no month title",
+  "published": "2026-12-28T05:34:22Z"
 }

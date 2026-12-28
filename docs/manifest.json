@@ -1,9 +1,9 @@
 {
-  "version": 136,
-  "file": "dashboard-136.html",
-  "sha256": "a436af8b6ea927be946a235e95d345d002c42002db4b2f8a347d9d92b8f99b30",
-  "size": 12061256,
-  "sig": "MEUCIQCF31onUeP+O4MCkkzc+6LA4MLdO+SdaXXa6quqV7LC4gIgX50p5T9sdDxpV5VDUcyj86v/pCIj2xD0ljLJTHP/ySQ=",
-  "notes": "7-day schedule: no month title",
-  "published": "2026-12-28T05:34:22Z"
+  "version": 137,
+  "file": "dashboard-137.html",
+  "sha256": "51c8252b45fd5626faa9100e6e539a58192f57a596f25c45cd4e767de2265725",
+  "size": 12067559,
+  "sig": "MEUCIDwjNk2f5IbKenhQcUi8F4otBHF0JurskzVaC4kCJXzKAiEA+iwZXwmv5CmtO+MdGI6NZ+KfER/Y/ckzTPbqJrO+r0k=",
+  "notes": "Bigger team logos; soccer scorers kept",
+  "published": "2026-12-28T16:01:19Z"
 }

@@ -15,6 +15,7 @@ Runs in the background on the Pi and does what the Android app used to:
     show it under its Timer bar. Only public web addresses; nothing on the home network.
   * thermostats (kit 1.5): talks to the matter.js server on this Pi (127.0.0.1:5580) to read and change thermostats over
     the home Wi-Fi (Matter), and pairs one from an 11-digit code
+  * logo boxes (kit 1.7): where the art sits in a team logo from ESPN, so the dashboard can cut off its empty border
   * weather station (kit 1.6): reads your own Ecowitt or Davis WeatherLink Live station on the home Wi-Fi (its local
     connection, no account or key) and finds one on the Pi's own network
   * music (kit 1.3): reports what phones are playing to "Mutiny" over AirPlay or Bluetooth, takes play/pause/skip and
@@ -25,7 +26,7 @@ busctl, wpctl, bluetoothctl, bt-agent (bluez-tools) and shairport-sync.
 """
 import base64, hashlib, http.server, json, os, re, shutil, socketserver, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
-VERSION = '1.6'
+VERSION = '1.7'
 HOME = os.path.expanduser(os.environ.get('MUTINY_HOME', '~/mutiny'))
 PORT = int(os.environ.get('MUTINY_PORT', '8737'))
 MANIFEST_URL = os.environ.get('MUTINY_MANIFEST', 'https://flashsnax00.github.io/tablet-os/manifest.json')
@@ -635,6 +636,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, music_status())
         if path == '/api/thermostats':
             return self.send(200, thermo_list())
+        if path == '/api/logo-box':
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            return self.send(200, logo_box((q.get('url') or [''])[0]))
         if path in ('/api/station', '/api/station/find'):
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             brand = (q.get('brand') or [''])[0]
@@ -2011,6 +2015,135 @@ def station_find(brand):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Logo boxes (kit 1.7)
+# Where the art sits inside a team logo image, so the dashboard can cut off its empty border and every logo fills the same
+# space. The Pi fetches the PNG once (only from ESPN's logo server), finds the visible part from its transparency, and keeps
+# the answer in ~/mutiny/logo-boxes.json. Pure standard library: a small PNG reader (8-bit, not interlaced).
+# ---------------------------------------------------------------------------------------------------------------------
+import struct, zlib
+
+LOGO_FILE = os.path.join(HOME, 'logo-boxes.json')
+LOGO_HOSTS = tuple(h for h in os.environ.get('MUTINY_LOGO_HOSTS', 'a.espncdn.com').split(',') if h)
+LOGO_LOCK = threading.Lock()
+LOGO_BOXES = {}
+
+
+def logo_load():
+    global LOGO_BOXES
+    try:
+        with open(LOGO_FILE) as f:
+            LOGO_BOXES = json.load(f)
+    except Exception:
+        LOGO_BOXES = {}
+
+
+def logo_save():
+    try:
+        tmp = LOGO_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(LOGO_BOXES, f)
+        os.replace(tmp, LOGO_FILE)
+    except Exception:
+        pass
+
+
+def png_alpha_box(data, threshold=20):
+    """[left, top, right, bottom] as fractions of the image, for the pixels you can see; None if it can't tell"""
+    if data[:8] != b'\x89PNG\r\n\x1a\n':
+        return None
+    pos, idat, plte, trns, ihdr = 8, [], None, None, None
+    while pos + 8 <= len(data):
+        n, kind = struct.unpack('>I4s', data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + n]
+        pos += 12 + n
+        if kind == b'IHDR':
+            ihdr = struct.unpack('>IIBBBBB', body)
+        elif kind == b'PLTE':
+            plte = body
+        elif kind == b'tRNS':
+            trns = body
+        elif kind == b'IDAT':
+            idat.append(body)
+        elif kind == b'IEND':
+            break
+    if not ihdr:
+        return None
+    w, h, depth, ctype, _, _, interlace = ihdr
+    if depth != 8 or interlace != 0 or ctype not in (0, 2, 3, 4, 6):
+        return None
+    if ctype in (0, 2) and not trns:
+        return [0, 0, 1, 1]   # no transparency: the whole image is the logo
+    bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
+    raw = zlib.decompress(b''.join(idat))
+    stride = w * bpp
+    prev = bytearray(stride)
+    x0, y0, x1, y1 = w, h, -1, -1
+    alpha_of = None
+    if ctype == 3:
+        table = bytes(trns or b'') + b'\xff' * 256
+        alpha_of = lambda row, x: table[row[x]]
+    i = 0
+    for y in range(h):
+        f = raw[i]; line = bytearray(raw[i + 1:i + 1 + stride]); i += 1 + stride
+        if f == 1:
+            for k in range(bpp, stride):
+                line[k] = (line[k] + line[k - bpp]) & 255
+        elif f == 2:
+            for k in range(stride):
+                line[k] = (line[k] + prev[k]) & 255
+        elif f == 3:
+            for k in range(stride):
+                a = line[k - bpp] if k >= bpp else 0
+                line[k] = (line[k] + ((a + prev[k]) >> 1)) & 255
+        elif f == 4:
+            for k in range(stride):
+                a = line[k - bpp] if k >= bpp else 0
+                b = prev[k]; c = prev[k - bpp] if k >= bpp else 0
+                p = a + b - c; pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[k] = (line[k] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        prev = line
+        if ctype in (4, 6):
+            al = line[bpp - 1::bpp]
+        elif ctype == 3:
+            al = bytes(alpha_of(line, x) for x in range(w))
+        else:   # gray / RGB with a transparent colour key
+            key = trns[1::2][:bpp] if len(trns) >= 2 * bpp else b''
+            al = bytes(0 if bytes(line[x * bpp:(x + 1) * bpp]) == key else 255 for x in range(w))
+        seen = [x for x in range(w) if al[x] > threshold]
+        if seen:
+            y0 = min(y0, y); y1 = y
+            x0 = min(x0, seen[0]); x1 = max(x1, seen[-1])
+    if x1 < 0:
+        return None
+    return [round(x0 / w, 3), round(y0 / h, 3), round((x1 + 1) / w, 3), round((y1 + 1) / h, 3)]
+
+
+def logo_box(url):
+    try:
+        u = urllib.parse.urlparse(url)
+    except Exception:
+        return {'ok': False, 'error': 'bad address'}
+    if u.scheme not in ('https', 'http') or u.hostname not in LOGO_HOSTS or not u.path.lower().endswith('.png'):
+        return {'ok': False, 'error': 'not a team logo'}
+    with LOGO_LOCK:
+        if url in LOGO_BOXES:
+            return {'ok': True, 'box': LOGO_BOXES[url]}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': f'Mutiny/{VERSION}'}), timeout=15) as r:
+            data = r.read(3_000_000)
+        box = png_alpha_box(data)
+    except Exception as e:
+        return {'ok': False, 'error': 'couldn’t read the logo'}
+    with LOGO_LOCK:
+        LOGO_BOXES[url] = box
+        if len(LOGO_BOXES) > 3000:   # keep it small
+            for k in list(LOGO_BOXES)[:1000]:
+                LOGO_BOXES.pop(k, None)
+        logo_save()
+    return {'ok': True, 'box': box}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # Recipe pages (kit 1.4)
 # The dashboard shows a shared recipe's website under its Timer bar. Most sites refuse to be shown inside another page,
 # so the helper fetches the page itself and serves it from its own local port (8739, local only), with a <base> pointing back at
@@ -2153,6 +2286,7 @@ def main():
     load_cals()
     music_load()
     thermo_load()
+    logo_load()
     if '--install-latest' in sys.argv:   # used once by the installer: fetch and check the newest version, then exit
         check_for_update()
         if state['ready'] and apply_update():

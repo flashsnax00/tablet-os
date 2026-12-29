@@ -1,9 +1,9 @@
 {
-  "version": 138,
-  "file": "dashboard-138.html",
-  "sha256": "68b26d77aa633593efa29c543add3e85e15a1c99176516e4d0981523f78efdbb",
-  "size": 12103410,
-  "sig": "MEUCIQCwQgljJoBl7Tkjer8SkkGa2BgLj5t10SHpaYlmicTsUQIgaRKwnLcsiEv5gmRufdd7hRrayOXBzILd6v2y0dQLdjc=",
-  "notes": "To Do: lists per person, repeats, Siri via the Mutiny task Shortcut",
-  "published": "2026-12-28T18:12:30Z"
+  "version": 140,
+  "file": "dashboard-140.html",
+  "sha256": "1640d8bc9ea762e7a2ca0d032fa0abd84214872f9ea8288b1f5a49225d91ee20",
+  "size": 12123678,
+  "sig": "MEQCIE2xeuMcV1GUkh8zCBNv6Z2wa95lOsjpp7w1S9qRoy0hAiBp0M+Y+VdMEgi1vgm1vUqeNdlO0+zjfODus0n3odvzKw==",
+  "notes": "Settings as tiles; all basic weather alerts",
+  "published": "2026-12-29T17:47:47Z"
 }

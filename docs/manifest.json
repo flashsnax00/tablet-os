@@ -1,9 +1,9 @@
 {
-  "version": 140,
-  "file": "dashboard-140.html",
-  "sha256": "1640d8bc9ea762e7a2ca0d032fa0abd84214872f9ea8288b1f5a49225d91ee20",
-  "size": 12123678,
-  "sig": "MEQCIE2xeuMcV1GUkh8zCBNv6Z2wa95lOsjpp7w1S9qRoy0hAiBp0M+Y+VdMEgi1vgm1vUqeNdlO0+zjfODus0n3odvzKw==",
-  "notes": "Settings as tiles; all basic weather alerts",
-  "published": "2026-12-29T17:47:47Z"
+  "version": 141,
+  "file": "dashboard-141.html",
+  "sha256": "b1c4f61f479cd2d56f7af74bcca62787c3b7822ae42eb338a2e0cc96b2b160b8",
+  "size": 12124436,
+  "sig": "MEUCIQDiaFVKX97xf8MRQJx8elz4E47t4iulRlUOk481lL6zpwIgK7FzjF251O1p5+vinht2+CeWGgAxgZ/3UwU7tj5hDsw=",
+  "notes": "5-day alert bars in rows; three alert pills",
+  "published": "2026-12-29T18:19:57Z"
 }

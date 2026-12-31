@@ -1,9 +1,9 @@
 {
-  "version": 143,
-  "file": "dashboard-143.html",
-  "sha256": "03aba8d7e7df4288eb4b658d2f239b5107be6b1fbaf766d2b83d6e3841f19f30",
-  "size": 18775740,
-  "sig": "MEUCIBNTEAG9RE2d35msEm514kWFZ2iyJ2p1jKU/MFo+YJAlAiEA7LowDr/ui4DctXvhuU6mdUQekTxPyQwLWQJ3N4puQbU=",
-  "notes": "Fine Art planes style; all plane pictures face right",
-  "published": "2026-12-31T18:11:05Z"
+  "version": 144,
+  "file": "dashboard-144.html",
+  "sha256": "a910ab6da16ed2233e2f911897eb19ecfca30b4ba138d88082872c6b3e3649f5",
+  "size": 18776262,
+  "sig": "MEQCIDlpj7KAmE1fQhladOok1OuLFJZ5sGjEe467zC+hbJdtAiBn6MU5ARaIW1TNsi8mC/7FSVVzG4Q/SUPCZPBMw7frJQ==",
+  "notes": "Security: outside text always stays plain text; no visible change",
+  "published": "2026-12-31T20:20:08Z"
 }

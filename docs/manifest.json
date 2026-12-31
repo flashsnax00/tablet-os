@@ -1,9 +1,9 @@
 {
-  "version": 142,
-  "file": "dashboard-142.html",
-  "sha256": "6916b989bbac5e79315fc51542513759d04d79d0f1bb3f3b89d944d2ccd062de",
-  "size": 17061168,
-  "sig": "MEUCIQCqcTX1to6j23P6ZWg18pIXr8qVwS6q5MSGQvnH931YawIgDb6RE4RJY/9lCRzfdzbM/PUDA15yVL2dfB4aYqPfpQo=",
-  "notes": "Sharp plane pictures; library is the 172 sharp ones; build list starts fresh",
-  "published": "2026-12-30T20:50:02Z"
+  "version": 143,
+  "file": "dashboard-143.html",
+  "sha256": "03aba8d7e7df4288eb4b658d2f239b5107be6b1fbaf766d2b83d6e3841f19f30",
+  "size": 18775740,
+  "sig": "MEUCIBNTEAG9RE2d35msEm514kWFZ2iyJ2p1jKU/MFo+YJAlAiEA7LowDr/ui4DctXvhuU6mdUQekTxPyQwLWQJ3N4puQbU=",
+  "notes": "Fine Art planes style; all plane pictures face right",
+  "published": "2026-12-31T18:11:05Z"
 }

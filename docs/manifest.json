@@ -1,9 +1,9 @@
 {
-  "version": 144,
-  "file": "dashboard-144.html",
-  "sha256": "a910ab6da16ed2233e2f911897eb19ecfca30b4ba138d88082872c6b3e3649f5",
-  "size": 18776262,
-  "sig": "MEQCIDlpj7KAmE1fQhladOok1OuLFJZ5sGjEe467zC+hbJdtAiBn6MU5ARaIW1TNsi8mC/7FSVVzG4Q/SUPCZPBMw7frJQ==",
-  "notes": "Security: outside text always stays plain text; no visible change",
-  "published": "2026-12-31T20:20:08Z"
+  "version": 145,
+  "file": "dashboard-145.html",
+  "sha256": "3a445c1ffecdad32fc28910a75b9f917085513af7a50b7b43b86860be32b7ea9",
+  "size": 18779081,
+  "sig": "MEYCIQDQas963O1N3vptEYTBlr29n4RNRwiet8ksuqxK/27D3gIhAI+gm6G4YicnDxTQpq5Iaga6cRpntasCz/IzPXoCMHUG",
+  "notes": "Art Mode planes: closest big in the middle, up to 6, standard header; Default | Art Mode switch",
+  "published": "2027-01-01T01:10:16Z"
 }

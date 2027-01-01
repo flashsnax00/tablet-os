@@ -1,9 +1,9 @@
 {
-  "version": 146,
-  "file": "dashboard-146.html",
-  "sha256": "b88126f318793d80549179eb5bb5f8786728e28de4f819172f54f4910ed80a9e",
-  "size": 18779505,
-  "sig": "MEYCIQCy3IbxYrL2SkPe3zVwESuYGBh3AiS++IqhQSc5mV2qxQIhAKQK9p4hqGN4Jqmd5C5r3DSu8r1lYc/q1+BkCr+4jngU",
-  "notes": "Team names on playoff brackets; no scorers on the last-game bar",
-  "published": "2027-01-01T06:00:56Z"
+  "version": 148,
+  "file": "dashboard-148.html",
+  "sha256": "bbfab1d4ba0f1fe92461b6b958e6edfa558064e3ba19afc6852bba3ca9db4fb7",
+  "size": 18792278,
+  "sig": "MEUCICV2pBBw+2lw7dTE+sU/hmfpLLQ8s5Ln8BwvIdLzivrhAiEAgbcRbyBQmHG9m2vTy4G9y3kkWVMKvbrF8cHBJvX4WUc=",
+  "notes": "Welcome prompt, time zone from the address, Erase everything, Honolulu/FAANG samples, FCS and Division II",
+  "published": "2027-01-01T20:14:19Z"
 }

@@ -13,6 +13,7 @@ Runs in the background on the Pi and does what the Android app used to:
     and opens a small "add a calendar" page on your Wi-Fi only while the QR code is on screen
   * recipe pages (kit 1.4): fetches a shared recipe's page and serves it sandboxed on port 8739 (local only), so the dashboard can
     show it under its Timer bar. Only public web addresses; nothing on the home network.
+  * time zone and erase (kit 1.7): sets the Pi's time zone from the home address; erases this screen's calendar links
   * thermostats (kit 1.5): talks to the matter.js server on this Pi (127.0.0.1:5580) to read and change thermostats over
     the home Wi-Fi (Matter), and pairs one from an 11-digit code
   * logo boxes (kit 1.7): where the art sits in a team logo from ESPN, so the dashboard can cut off its empty border
@@ -627,7 +628,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'shell': f'Mutiny host {VERSION} (Raspberry Pi)', 'source': MANIFEST_URL, 'lastCheck': state['lastCheck'],
                 'latest': state['latest'], 'ready': state['ready'], 'notes': state['notes'], 'error': state['error'],
                 'checking': state['checking'], 'rolledBack': state['rolledBack'], 'current': version_of(CURRENT)},
-                'wifi': wifi_status(), 'debug': os.path.exists(DEBUG_FLAG), 'calendarLinks': True, 'pair': pair_status()})
+                'wifi': wifi_status(), 'debug': os.path.exists(DEBUG_FLAG), 'calendarLinks': True, 'pair': pair_status(), 'timezone': current_tz(), 'kit17': True})
         if path == '/api/wifi/scan':
             return self.send(200, wifi_scan())
         if path == '/api/recipes/viewer':
@@ -705,6 +706,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, update_calendar(str(b.get('id', '')), b.get('name'), b.get('color')))
         if path == '/api/calendars/remove':
             return self.send(200, remove_calendar(str(b.get('id', ''))))
+        if path == '/api/calendars/erase':
+            return self.send(200, erase_calendars())
+        if path == '/api/timezone':
+            return self.send(200, set_timezone(b.get('tz', '')))
         if path == '/api/pair/start':
             return self.send(200, start_pair())
         if path == '/api/pair/stop':
@@ -906,6 +911,53 @@ def update_calendar(cid, name=None, color=None):
             c['color'] = color
         save_cals()
         return {'ok': True, 'calendar': cal_meta(c)}
+
+
+# ---- The time zone (kit 1.7): the dashboard works it out from the home address; the Pi's own clock is switched to it ----
+ZONEINFO = '/usr/share/zoneinfo'
+
+
+def current_tz():
+    try:
+        r = subprocess.run(['timedatectl', 'show', '-p', 'Timezone', '--value'], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except Exception:
+        pass
+    try:
+        with open('/etc/timezone') as f:
+            return f.read().strip()
+    except Exception:
+        return ''
+
+
+def set_timezone(tz):
+    """Switch the Pi to a time zone (a name like Pacific/Honolulu, checked against the system's own list). The installer
+    allows exactly this one command without a password (/etc/sudoers.d/mutiny-timezone). The kiosk browser restarts so
+    every clock on screen follows."""
+    tz = str(tz or '').strip()
+    if not re.fullmatch(r'[A-Za-z]+(?:/[A-Za-z0-9_+\-]+){0,2}', tz) or not os.path.isfile(os.path.join(ZONEINFO, tz)):
+        return {'ok': False, 'error': 'unknown time zone'}
+    if current_tz() == tz:
+        return {'ok': True, 'changed': False, 'tz': tz}
+    try:
+        r = subprocess.run(['sudo', '-n', '/usr/bin/timedatectl', 'set-timezone', tz], capture_output=True, text=True, timeout=20)
+    except Exception as e:
+        return {'ok': False, 'error': str(e)[:200]}
+    if r.returncode != 0:
+        return {'ok': False, 'error': (r.stderr or r.stdout or 'could not change the time zone').strip()[:200]}
+    threading.Timer(1.5, restart_kiosk).start()
+    return {'ok': True, 'changed': True, 'tz': tz}
+
+
+# ---- Erase everything (kit 1.7): this screen's calendar links go; Wi-Fi, Bluetooth and thermostat pairings stay ----
+def erase_calendars():
+    with cal_lock:
+        n = len(cals)
+        cals[:] = []
+        save_cals()
+    cal_cache.clear()
+    return {'ok': True, 'removed': n}
 
 
 def remove_calendar(cid):

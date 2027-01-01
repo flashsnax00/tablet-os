@@ -13,6 +13,7 @@
 #   (kit 1.4 adds the recipe page viewer: nothing to install, it is part of mutiny_host.py)
 #   6. music (kit 1.3): phones can play to "Mutiny" with AirPlay (Shairport Sync) or Bluetooth (BlueZ + PipeWire)
 #   (kit 1.6 adds the weather station reader: nothing to install, it is part of mutiny_host.py)
+#   (kit 1.7: the time zone follows the home address; allows exactly one command, timedatectl set-timezone, without a password)
 #   7. thermostats (kit 1.5): Node.js (from nodejs.org, checked against its published checksum) and the open-source matter.js
 #      server (Apache-2.0) in ~/mutiny, running on this Pi only (127.0.0.1:5580), to control thermostats over the home Wi-Fi (Matter)
 # Running it again updates the host and keeps your settings.
@@ -176,6 +177,16 @@ if command -v raspi-config >/dev/null; then
   sudo raspi-config nonint do_boot_behaviour B4 || echo "  (couldn't set automatic desktop sign-in: set it in Raspberry Pi Configuration)"
   sudo raspi-config nonint do_blanking 1 || echo "  (couldn't turn off screen blanking: turn it off in Raspberry Pi Configuration → Display)"
 fi
+# The time zone follows the home address (kit 1.7): allow exactly this one command without a password, nothing else.
+# The rule is checked with visudo before it's put in place, so a mistake can't lock sudo.
+SUDO_TZ="$(mktemp)"
+printf '%s ALL=(root) NOPASSWD: /usr/bin/timedatectl set-timezone *\n' "$USER" > "$SUDO_TZ"
+if sudo visudo -cf "$SUDO_TZ" >/dev/null; then
+  sudo install -m 0440 -o root -g root "$SUDO_TZ" /etc/sudoers.d/mutiny-timezone
+else
+  echo "  (couldn't allow time zone changes: set the time zone in Raspberry Pi Configuration instead)"
+fi
+rm -f "$SUDO_TZ"
 mkdir -p "$HOME/.local/share/applications" "$HOME/Desktop"
 cat > "$HOME/.local/share/applications/mutiny-os.desktop" <<EOF
 [Desktop Entry]

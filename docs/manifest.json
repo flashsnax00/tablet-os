@@ -1,9 +1,9 @@
 {
-  "version": 145,
-  "file": "dashboard-145.html",
-  "sha256": "3a445c1ffecdad32fc28910a75b9f917085513af7a50b7b43b86860be32b7ea9",
-  "size": 18779081,
-  "sig": "MEYCIQDQas963O1N3vptEYTBlr29n4RNRwiet8ksuqxK/27D3gIhAI+gm6G4YicnDxTQpq5Iaga6cRpntasCz/IzPXoCMHUG",
-  "notes": "Art Mode planes: closest big in the middle, up to 6, standard header; Default | Art Mode switch",
-  "published": "2027-01-01T01:10:16Z"
+  "version": 146,
+  "file": "dashboard-146.html",
+  "sha256": "b88126f318793d80549179eb5bb5f8786728e28de4f819172f54f4910ed80a9e",
+  "size": 18779505,
+  "sig": "MEYCIQCy3IbxYrL2SkPe3zVwESuYGBh3AiS++IqhQSc5mV2qxQIhAKQK9p4hqGN4Jqmd5C5r3DSu8r1lYc/q1+BkCr+4jngU",
+  "notes": "Team names on playoff brackets; no scorers on the last-game bar",
+  "published": "2027-01-01T06:00:56Z"
 }

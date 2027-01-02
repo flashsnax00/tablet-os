@@ -14,6 +14,10 @@ Runs in the background on the Pi and does what the Android app used to:
   * recipe pages (kit 1.4): fetches a shared recipe's page and serves it sandboxed on port 8739 (local only), so the dashboard can
     show it under its Timer bar. Only public web addresses; nothing on the home network.
   * time zone and erase (kit 1.7): sets the Pi's time zone from the home address; erases this screen's calendar links
+  * Google sign-in (kit 1.8): this screen signs in to its own Google account (kept in google.json on this Pi only) and reads
+    and changes its calendars with Google directly, adding events only to the one calendar chosen for new events
+  * To Do (kit 1.8): keeps this screen's To Do list on the Pi (todo.json); "Add from your phone" also takes the setup text
+    that connects a screen to its Google script, and the address a phone lands on after signing in to Google
   * thermostats (kit 1.5): talks to the matter.js server on this Pi (127.0.0.1:5580) to read and change thermostats over
     the home Wi-Fi (Matter), and pairs one from an 11-digit code
   * logo boxes (kit 1.7): where the art sits in a team logo from ESPN, so the dashboard can cut off its empty border
@@ -27,7 +31,7 @@ busctl, wpctl, bluetoothctl, bt-agent (bluez-tools) and shairport-sync.
 """
 import base64, hashlib, http.server, json, os, re, shutil, socketserver, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
-VERSION = '1.7'
+VERSION = '1.8'
 HOME = os.path.expanduser(os.environ.get('MUTINY_HOME', '~/mutiny'))
 PORT = int(os.environ.get('MUTINY_PORT', '8737'))
 MANIFEST_URL = os.environ.get('MUTINY_MANIFEST', 'https://flashsnax00.github.io/tablet-os/manifest.json')
@@ -607,8 +611,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return False
         return True
 
-    def body(self):
-        n = min(int(self.headers.get('Content-Length') or 0), 10_000)
+    def body(self, limit=10_000):
+        n = min(int(self.headers.get('Content-Length') or 0), limit)
         try:
             return json.loads(self.rfile.read(n) or b'{}')
         except Exception:
@@ -628,7 +632,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'shell': f'Mutiny host {VERSION} (Raspberry Pi)', 'source': MANIFEST_URL, 'lastCheck': state['lastCheck'],
                 'latest': state['latest'], 'ready': state['ready'], 'notes': state['notes'], 'error': state['error'],
                 'checking': state['checking'], 'rolledBack': state['rolledBack'], 'current': version_of(CURRENT)},
-                'wifi': wifi_status(), 'debug': os.path.exists(DEBUG_FLAG), 'calendarLinks': True, 'pair': pair_status(), 'timezone': current_tz(), 'kit17': True})
+                'wifi': wifi_status(), 'debug': os.path.exists(DEBUG_FLAG), 'calendarLinks': True, 'pair': pair_status(), 'timezone': current_tz(), 'kit17': True, 'kit18': True, 'google': g_status()})
         if path == '/api/wifi/scan':
             return self.send(200, wifi_scan())
         if path == '/api/recipes/viewer':
@@ -650,6 +654,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             data, ctype = music_art((q.get('k') or [''])[0])
             return self.send(200, data, ctype) if data else self.send(404, {'error': 'no cover'})
+        if path == '/oauth/callback':
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if (q.get('error') or [''])[0]:
+                r = {'ok': False, 'error': 'The sign-in was cancelled.'}
+            else:
+                r = g_finish((q.get('code') or [''])[0], (q.get('state') or [''])[0])
+            g_note['error'] = '' if r.get('ok') else r.get('error', '')
+            self.send_response(302)
+            self.send_header('Location', '/?google=' + ('signedin' if r.get('ok') else 'error'))
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if path == '/api/google':
+            return self.send(200, g_status())
+        if path in ('/api/google/calendars', '/api/google/events'):
+            try:
+                if path == '/api/google/calendars':
+                    return self.send(200, g_calendars())
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                try:
+                    frm = dt.datetime.fromisoformat(q['from'][0].replace('Z', '+00:00'))
+                    to = dt.datetime.fromisoformat(q['to'][0].replace('Z', '+00:00'))
+                    if not (dt.timedelta(0) < to - frm <= dt.timedelta(days=62)):
+                        raise ValueError
+                except (KeyError, ValueError, IndexError):
+                    return self.send(400, {'error': 'bad date range'})
+                return self.send(200, g_events((q.get('ids') or [''])[0].split(','), frm, to))
+            except PermissionError as e:
+                return self.send(401, {'ok': False, 'error': str(e), 'signedOut': True})
+            except Exception as e:
+                return self.send(502, {'ok': False, 'error': str(e)[:200]})
+        if path == '/api/todo':
+            return self.send(200, todo_read())
+        if path == '/api/pair/connect':
+            text, pair['connect'] = pair.get('connect', ''), ''
+            return self.send(200, {'text': text})
         if path == '/api/calendars':
             with cal_lock:
                 return self.send(200, {'calendars': [cal_meta(c) for c in cals]})
@@ -668,7 +708,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.local_only():
             return
-        path, b = self.path.split('?')[0], self.body()
+        path = self.path.split('?')[0]
+        b = self.body(TODO_MAX_BYTES + 1000 if path == '/api/todo' else 10_000)
         # a page from elsewhere can't post here (the browser sends its Origin); only the dashboard itself can
         origin = self.headers.get('Origin')
         if origin and origin not in (f'http://127.0.0.1:{PORT}', f'http://localhost:{PORT}'):
@@ -707,11 +748,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/api/calendars/remove':
             return self.send(200, remove_calendar(str(b.get('id', ''))))
         if path == '/api/calendars/erase':
-            return self.send(200, erase_calendars())
+            r = erase_calendars()
+            if b.get('all'):            # "Erase everything": the Google sign-in and the To Do list go too
+                g_erase()
+                todo_erase()
+            return self.send(200, r)
+        if path == '/api/google/client':
+            return self.send(200, g_set_client(b.get('clientId'), b.get('clientSecret')))
+        if path == '/api/google/start':
+            return self.send(200, g_start())
+        if path == '/api/google/phone':
+            r = g_start()
+            if not r.get('ok'):
+                return self.send(200, r)
+            p = start_pair('google')
+            return self.send(200, p if not p.get('ok') else {**p, 'signIn': r['url']})
+        if path == '/api/google/writeto':
+            try:
+                return self.send(200, g_set_write(b.get('id')))
+            except Exception as e:
+                return self.send(200, {'ok': False, 'error': str(e)[:200]})
+        if path == '/api/google/event':
+            try:
+                return self.send(200, g_change(str(b.get('op', '')), b.get('event'), b.get('changes')))
+            except PermissionError as e:
+                return self.send(200, {'ok': False, 'error': str(e), 'signedOut': True})
+            except Exception as e:
+                return self.send(200, {'ok': False, 'error': str(e)[:200]})
+        if path == '/api/google/signout':
+            return self.send(200, g_signout())
+        if path == '/api/todo':
+            return self.send(200, todo_write(b.get('todo')))
         if path == '/api/timezone':
             return self.send(200, set_timezone(b.get('tz', '')))
         if path == '/api/pair/start':
-            return self.send(200, start_pair())
+            return self.send(200, start_pair(str(b.get('purpose') or 'calendar')))
         if path == '/api/pair/stop':
             return self.send(200, stop_pair())
         if path == '/api/thermostats/set':
@@ -970,7 +1041,8 @@ def remove_calendar(cid):
 
 
 # ---- "Add from your phone": a page on your Wi-Fi, only while the QR code is up, with a one-time code ----
-pair = {'active': False, 'code': '', 'expires': 0, 'tries': 0, 'added': [], 'server': None, 'url': ''}
+pair = {'active': False, 'code': '', 'expires': 0, 'tries': 0, 'added': [], 'server': None, 'url': '', 'purpose': 'calendar', 'signIn': '', 'connect': '', 'google': ''}
+PAIR_PATHS = {'calendar': '/add', 'connect': '/connect', 'google': '/google'}
 PAIR_SECONDS = 600
 
 
@@ -985,19 +1057,32 @@ def lan_ip():
         s.close()
 
 
-def start_pair():
+def start_pair(purpose='calendar'):
+    purpose = purpose if purpose in PAIR_PATHS else 'calendar'
     if pair['active'] and time.time() < pair['expires']:
         pair['expires'] = time.time() + PAIR_SECONDS
+        if pair['purpose'] != purpose:
+            ip = pair['url'].split('//')[1].split(':')[0]
+            pair.update(purpose=purpose, url=f'http://{ip}:{PAIR_PORT}{PAIR_PATHS[purpose]}?code={pair["code"]}')
+        if purpose == 'google':
+            pair['signIn'] = g_start().get('url', '')
         return {'ok': True, 'url': pair['url'], 'code': pair['code'], 'expires': pair['expires']}
     ip = lan_ip()
     if not ip or ip.startswith('127.'):
         return {'ok': False, 'error': 'The Pi isn’t on a Wi-Fi network, so a phone can’t reach it. Use “Paste a link here” instead.'}
-    try:
-        srv = Server(('0.0.0.0', PAIR_PORT), PairHandler)
-    except OSError as e:
-        return {'ok': False, 'error': f'Couldn’t open the phone page ({e}).'}
+    srv = None
+    for _ in range(12):            # a page that just closed can take a moment to let go of its port
+        try:
+            srv = Server(('0.0.0.0', PAIR_PORT), PairHandler)
+            break
+        except OSError as e:
+            err = e
+            time.sleep(0.25)
+    if not srv:
+        return {'ok': False, 'error': f'Couldn’t open the phone page ({err}).'}
     code = f'{secrets.randbelow(1_000_000):06d}'
-    pair.update(active=True, code=code, expires=time.time() + PAIR_SECONDS, tries=0, added=[], server=srv, url=f'http://{ip}:{PAIR_PORT}/add?code={code}')
+    pair.update(active=True, code=code, expires=time.time() + PAIR_SECONDS, tries=0, added=[], server=srv, purpose=purpose, google='', connect='',
+                signIn=g_start().get('url', '') if purpose == 'google' else '', url=f'http://{ip}:{PAIR_PORT}{PAIR_PATHS[purpose]}?code={code}')
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     threading.Thread(target=_pair_timeout, args=(srv,), daemon=True).start()
     log('phone page open on your Wi-Fi for 10 minutes')
@@ -1021,7 +1106,8 @@ def stop_pair():
 
 
 def pair_status():
-    return {'active': pair['active'], 'expires': pair['expires'], 'added': pair['added']}
+    return {'active': pair['active'], 'expires': pair['expires'], 'added': pair['added'], 'purpose': pair['purpose'],
+            'connect': bool(pair.get('connect')), 'google': pair.get('google', '')}
 
 
 PHONE_PAGE = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1071,6 +1157,47 @@ function again(){document.getElementById('url').value='';document.getElementById
 </script></body></html>'''
 
 
+def html_attr(v):
+    return str(v or '').replace('&', '&amp;').replace('"', '&quot;').replace('<', '&lt;').replace('>', '&gt;')
+
+
+PHONE_STYLE = PHONE_PAGE[PHONE_PAGE.index('<style>'):PHONE_PAGE.index('</style>') + 8]
+CONNECT_PAGE = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Connect this screen · Mutiny OS</title><meta name="robots" content="noindex">__STYLE__</head><body>
+<header><i></i><div><div class="k mono">MUTINY OS</div><h1>Connect this screen</h1></div></header>
+<div id="form"><div class="card"><div class="k mono">SETUP TEXT</div>
+<textarea id="t" placeholder="Paste the setup text from the person who set up this screen (it starts with MUTINY1)" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+<button id="go">Connect</button><div class="msg" id="msg"></div></div>
+<div class="help">The setup text is in <b>Settings → Screens</b> on the screen that set this one up: scan its QR code with your phone’s camera and copy the text.</div></div>
+<div id="done" class="card done" style="display:none"><div class="tick">✓</div><div style="font-size:22px;font-weight:900;margin-top:14px">Sent to the screen</div>
+<div style="font-size:15px;color:#57534e;margin-top:6px">Look at the screen to finish.</div></div>
+<footer class="mono">HOME WI-FI ONLY • CODE __CODE__</footer>
+<script>const code=new URLSearchParams(location.search).get('code')||'';const msg=(t,c)=>{const m=document.getElementById('msg');m.textContent=t;m.className='msg '+(c||'')};
+document.getElementById('go').onclick=async()=>{const text=document.getElementById('t').value.trim();if(!text)return msg('Paste the setup text first.','err');
+ try{const r=await fetch('/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code,text})});const j=await r.json();if(!j.ok)throw new Error(j.error||'Something went wrong');
+ document.getElementById('form').style.display='none';document.getElementById('done').style.display='block';}catch(e){msg(e.message==='Failed to fetch'?'Mutiny isn’t answering. Is the QR code still on its screen?':e.message,'err')}};
+</script></body></html>'''
+GOOGLE_PAGE = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in to Google · Mutiny OS</title><meta name="robots" content="noindex">__STYLE__</head><body>
+<header><i></i><div><div class="k mono">MUTINY OS</div><h1>Sign in to Google</h1></div></header>
+<div id="form"><div class="card"><div class="k mono">1 · SIGN IN</div>
+<a href="__SIGNIN__" target="_blank" rel="noopener"><button type="button">Sign in with Google</button></a>
+<div class="help" style="margin:14px 0 0">Google will say <b>“Google hasn’t verified this app.”</b> That’s expected: Google hasn’t reviewed Mutiny yet, and that review is coming. Tap <b>Advanced</b>, then <b>Go to Mutiny Tablet OS</b>, and allow calendar access.</div></div>
+<div class="card"><div class="k mono">2 · PASTE THE ADDRESS</div>
+<div style="font-size:14px;color:#44403c;margin-top:6px">At the end, the page won’t load. That’s expected. Copy that page’s whole address (tap the address bar, then Copy), come back to this tab and paste it here.</div>
+<textarea id="t" placeholder="http://127.0.0.1:8737/oauth/callback?…" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+<button id="go">Finish signing in</button><div class="msg" id="msg"></div></div></div>
+<div id="done" class="card done" style="display:none"><div class="tick">✓</div><div style="font-size:22px;font-weight:900;margin-top:14px">Signed in</div>
+<div style="font-size:15px;color:#57534e;margin-top:6px">The screen shows your calendars now.</div></div>
+<footer class="mono">HOME WI-FI ONLY • CODE __CODE__</footer>
+<script>const code=new URLSearchParams(location.search).get('code')||'';const msg=(t,c)=>{const m=document.getElementById('msg');m.textContent=t;m.className='msg '+(c||'')};
+document.getElementById('go').onclick=async()=>{const url=document.getElementById('t').value.trim();if(!url)return msg('Paste the address first.','err');msg('Finishing…');
+ try{const r=await fetch('/google',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code,url})});const j=await r.json();if(!j.ok)throw new Error(j.error||'Something went wrong');
+ document.getElementById('form').style.display='none';document.getElementById('done').style.display='block';}catch(e){msg(e.message==='Failed to fetch'?'Mutiny isn’t answering. Is the QR code still on its screen?':e.message,'err')}};
+</script></body></html>'''
+CONNECT_TEXT = re.compile(r'MUTINY1\s+(https://script\.google\.com/macros/s/[\w-]{10,120}/exec)\s+([A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4})(?:\s+(\S+@\S+\.\S+))?\s*')
+
+
 class PairHandler(http.server.BaseHTTPRequestHandler):
     """Answers on your Wi-Fi only while the QR code is up. It can only add a calendar link: it lists nothing, shows nothing back."""
     server_version = 'MutinyHost'
@@ -1084,13 +1211,20 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not pair['active'] or time.time() > pair['expires']:
             return self.send(410, b'<h1>This page has closed.</h1><p>Tap \xe2\x80\x9cAdd from your phone\xe2\x80\x9d on Mutiny again.</p>', 'text/html; charset=utf-8')
-        if self.path.split('?')[0] in ('/', '/add'):
-            page = PHONE_PAGE.replace('__COLORS__', json.dumps(COLORS)).replace('__CODE__', pair['code'][:3] + ' ' + pair['code'][3:])
+        where, shown = self.path.split('?')[0], pair['code'][:3] + ' ' + pair['code'][3:]
+        if where in ('/', PAIR_PATHS[pair['purpose']]):
+            if pair['purpose'] == 'connect':
+                page = CONNECT_PAGE.replace('__STYLE__', PHONE_STYLE).replace('__CODE__', shown)
+            elif pair['purpose'] == 'google':
+                page = GOOGLE_PAGE.replace('__STYLE__', PHONE_STYLE).replace('__SIGNIN__', html_attr(pair['signIn'])).replace('__CODE__', shown)
+            else:
+                page = PHONE_PAGE.replace('__COLORS__', json.dumps(COLORS)).replace('__CODE__', shown)
             return self.send(200, page.encode(), 'text/html; charset=utf-8')
         self.send(404, {'error': 'not found'})
 
     def do_POST(self):
-        if self.path.split('?')[0] != '/add':
+        where = self.path.split('?')[0]
+        if where != PAIR_PATHS[pair['purpose']]:
             return self.send(404, {'error': 'not found'})
         if not pair['active'] or time.time() > pair['expires']:
             return self.send(410, {'ok': False, 'error': 'This page has closed. Tap “Add from your phone” on Mutiny again.'})
@@ -1105,6 +1239,19 @@ class PairHandler(http.server.BaseHTTPRequestHandler):
                 stop_pair()
                 return self.send(403, {'ok': False, 'error': 'Too many wrong codes: the phone page has closed.'})
             return self.send(403, {'ok': False, 'error': 'Wrong code. Scan the QR code on Mutiny’s screen again.'})
+        if pair['purpose'] == 'connect':
+            m = CONNECT_TEXT.fullmatch(str(b.get('text', '')).strip())
+            if not m:
+                return self.send(400, {'ok': False, 'error': 'That isn’t a Mutiny setup text. Copy all of it: it starts with MUTINY1.'})
+            pair['connect'] = m.group(0).strip()
+            threading.Timer(1.0, stop_pair).start()
+            return self.send(200, {'ok': True})
+        if pair['purpose'] == 'google':
+            r = g_paste(b.get('url', ''))
+            pair['google'] = 'signedin' if r.get('ok') else ''
+            if r.get('ok'):
+                threading.Timer(1.0, stop_pair).start()
+            return self.send(200 if r.get('ok') else 400, r)
         r = add_calendar(b.get('url', ''), b.get('name', ''), b.get('color', ''))
         if r.get('ok'):
             pair['added'].append(r['calendar']['name'])
@@ -2332,11 +2479,397 @@ def view_server():
         log(f'recipe page viewer could not start on port {VIEW_PORT}: {e}')
 
 
+# ---- Google sign-in (kit 1.8): this screen signs in to its own Google account and talks to Google Calendar directly ----
+# The sign-in is kept in google.json on this Pi only (readable by this user only). Nothing about the calendars is stored.
+# Sign-in happens in a browser: on this screen (with a keyboard plugged in for typing), or on a phone that then pastes the
+# address it ends on through the "Add from your phone" page. Google doesn't allow calendars with its TV-style code sign-in.
+GOOGLE_FILE = os.path.join(HOME, 'google.json')
+TODO_FILE = os.path.join(HOME, 'todo.json')
+G_AUTH = os.environ.get('MUTINY_G_AUTH', 'https://accounts.google.com/o/oauth2/v2/auth')
+G_TOKEN = os.environ.get('MUTINY_G_TOKEN', 'https://oauth2.googleapis.com/token')
+G_REVOKE = os.environ.get('MUTINY_G_REVOKE', 'https://oauth2.googleapis.com/revoke')
+G_API = os.environ.get('MUTINY_G_API', 'https://www.googleapis.com/calendar/v3')
+G_SCOPES = 'https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly'
+G_PENDING_SECONDS = 15 * 60
+g_lock = threading.Lock()
+g = {}                 # clientId, clientSecret, refresh, access, expiry, email, writeTo
+g_pending = {}         # state -> {verifier, redirect, at}
+g_note = {'error': ''}
+
+
+def g_load():
+    try:
+        g.update(json.load(open(GOOGLE_FILE)))
+    except Exception:
+        pass
+
+
+def g_save():
+    tmp = GOOGLE_FILE + '.tmp'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(g, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, GOOGLE_FILE)
+
+
+def g_status():
+    return {'kit18': True, 'client': bool(g.get('clientId')), 'signedIn': bool(g.get('refresh')), 'email': g.get('email', ''),
+            'writeTo': g.get('writeTo', ''), 'error': g_note['error']}
+
+
+def g_set_client(cid, secret):
+    cid, secret = str(cid or '').strip(), str(secret or '').strip()
+    if not re.fullmatch(r'[\w.-]+\.apps\.googleusercontent\.com', cid) or not re.fullmatch(r'[\w-]{8,100}', secret):
+        return {'ok': False, 'error': 'That isn’t a Google sign-in ID.'}
+    with g_lock:
+        if g.get('clientId') != cid:          # a different app: the old sign-in belongs to the old one
+            for k in ('refresh', 'access', 'expiry', 'email'):
+                g.pop(k, None)
+        g.update(clientId=cid, clientSecret=secret)
+        g_save()
+    return {'ok': True}
+
+
+def _b64url(b):
+    return base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+
+
+def g_start():
+    """The Google sign-in address for this screen, with a one-time state and PKCE check."""
+    if not g.get('clientId'):
+        return {'ok': False, 'error': 'Google sign-in isn’t set up yet. Connect this screen to its Google script first.'}
+    now = time.time()
+    for k in [k for k, v in g_pending.items() if now - v['at'] > G_PENDING_SECONDS]:
+        g_pending.pop(k, None)
+    verifier = _b64url(secrets.token_bytes(48))
+    st = _b64url(secrets.token_bytes(24))
+    redirect = f'http://127.0.0.1:{PORT}/oauth/callback'
+    g_pending[st] = {'verifier': verifier, 'redirect': redirect, 'at': now}
+    q = urllib.parse.urlencode({
+        'client_id': g['clientId'], 'redirect_uri': redirect, 'response_type': 'code', 'scope': G_SCOPES,
+        'code_challenge': _b64url(hashlib.sha256(verifier.encode()).digest()), 'code_challenge_method': 'S256',
+        'state': st, 'access_type': 'offline', 'prompt': 'consent', 'include_granted_scopes': 'false'})
+    return {'ok': True, 'url': f'{G_AUTH}?{q}'}
+
+
+def _post_form(url, fields):
+    req = urllib.request.Request(url, data=urllib.parse.urlencode(fields).encode(), headers={'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'MutinyHost/' + VERSION})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read(200_000) or b'{}')
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read(20_000) or b'{}') | {'_status': e.code}
+        except Exception:
+            return {'error': f'HTTP {e.code}', '_status': e.code}
+
+
+def g_finish(code, st):
+    """Swap the one-time code Google sent back for this screen's sign-in."""
+    p = g_pending.pop(str(st or ''), None)
+    if not p or time.time() - p['at'] > G_PENDING_SECONDS:
+        return {'ok': False, 'error': 'That sign-in has run out or was already used. Start again with “Sign in with Google”.'}
+    if not re.fullmatch(r'[\w./~-]{10,512}', str(code or '')):
+        return {'ok': False, 'error': 'Google didn’t send back a sign-in code.'}
+    t = _post_form(G_TOKEN, {'code': code, 'client_id': g['clientId'], 'client_secret': g.get('clientSecret', ''),
+                             'redirect_uri': p['redirect'], 'grant_type': 'authorization_code', 'code_verifier': p['verifier']})
+    if not t.get('refresh_token') or not t.get('access_token'):
+        return {'ok': False, 'error': 'Google didn’t finish the sign-in (' + str(t.get('error_description') or t.get('error') or 'no answer') + ').'}
+    granted = set(str(t.get('scope', '')).split())
+    if 'https://www.googleapis.com/auth/calendar.events' not in granted:
+        return {'ok': False, 'error': 'Mutiny needs permission to see and add calendar events. Sign in again and tick the calendar box.'}
+    with g_lock:
+        g.update(refresh=t['refresh_token'], access=t['access_token'], expiry=time.time() + int(t.get('expires_in') or 3600) - 60)
+        g_save()
+    email = ''
+    try:
+        for c in g_api('GET', '/users/me/calendarList', {'minAccessRole': 'owner', 'maxResults': '50'}).get('items', []):
+            if c.get('primary'):
+                email = c.get('id', '')         # your main calendar's ID is your email address
+    except Exception:
+        pass
+    with g_lock:
+        g['email'] = email[:120]
+        g_save()
+    g_note['error'] = ''
+    log('signed in to Google')
+    return {'ok': True, 'email': email}
+
+
+def g_paste(text):
+    """A phone signed in and landed on an address this Pi can't serve to it: that address holds the code."""
+    text = str(text or '').strip()
+    try:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(text).query)
+    except Exception:
+        q = {}
+    if (q.get('error') or [''])[0]:
+        return {'ok': False, 'error': 'Google says the sign-in was cancelled (' + q['error'][0][:60] + ').'}
+    if not q.get('code') or not q.get('state'):
+        return {'ok': False, 'error': 'That doesn’t look like the address from the sign-in. Copy the whole address from the page that didn’t load.'}
+    return g_finish(q['code'][0], q['state'][0])
+
+
+def g_token():
+    with g_lock:
+        if g.get('access') and time.time() < float(g.get('expiry') or 0):
+            return g['access']
+        if not g.get('refresh'):
+            raise PermissionError('This screen isn’t signed in to Google.')
+        refresh, cid, secret = g['refresh'], g.get('clientId', ''), g.get('clientSecret', '')
+    t = _post_form(G_TOKEN, {'refresh_token': refresh, 'client_id': cid, 'client_secret': secret, 'grant_type': 'refresh_token'})
+    if not t.get('access_token'):
+        if t.get('error') == 'invalid_grant':     # revoked, or the password changed: sign in again
+            with g_lock:
+                for k in ('refresh', 'access', 'expiry'):
+                    g.pop(k, None)
+                g_save()
+            g_note['error'] = 'Google signed this screen out. Sign in again in Settings → Calendars.'
+            raise PermissionError(g_note['error'])
+        raise RuntimeError('Couldn’t reach Google (' + str(t.get('error') or 'no answer') + ').')
+    with g_lock:
+        g.update(access=t['access_token'], expiry=time.time() + int(t.get('expires_in') or 3600) - 60)
+        g_save()
+    return g['access']
+
+
+def g_api(method, path, query=None, body=None):
+    url = G_API + path + ('?' + urllib.parse.urlencode(query) if query else '')
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={'Authorization': 'Bearer ' + g_token(), 'Content-Type': 'application/json', 'User-Agent': 'MutinyHost/' + VERSION})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            raw = r.read(8_000_000)
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read(20_000)).get('error', {}).get('message', '')
+        except Exception:
+            msg = ''
+        raise RuntimeError(f'Google Calendar said no (HTTP {e.code}{": " + msg[:120] if msg else ""}).')
+
+
+def g_calendars():
+    items = g_api('GET', '/users/me/calendarList', {'minAccessRole': 'reader', 'maxResults': '100'}).get('items', [])
+    return {'ok': True, 'email': g.get('email', ''), 'writeTo': g.get('writeTo', ''), 'calendars': [{
+        'id': c.get('id', ''), 'name': (c.get('summaryOverride') or c.get('summary') or 'Calendar')[:60], 'color': c.get('backgroundColor', ''),
+        'primary': bool(c.get('primary')), 'canWrite': c.get('accessRole') in ('owner', 'writer'), 'timeZone': c.get('timeZone', '')} for c in items[:100]]}
+
+
+def g_set_write(cid):
+    cid = str(cid or '')
+    if cid and not any(c['id'] == cid and c['canWrite'] for c in g_calendars()['calendars']):
+        return {'ok': False, 'error': 'New events can only go to a calendar you can edit.'}
+    with g_lock:
+        g['writeTo'] = cid
+        g_save()
+    return {'ok': True, 'writeTo': cid}
+
+
+def g_events(ids, frm, to):
+    ids = [i for i in ids if i][:15]
+    out, cals = [], []
+    for idx, cid in enumerate(ids):
+        try:
+            meta = g_api('GET', '/calendars/' + urllib.parse.quote(cid, safe='') + '/events', {
+                'timeMin': frm.isoformat(), 'timeMax': to.isoformat(), 'singleEvents': 'true', 'orderBy': 'startTime', 'maxResults': '400'})
+        except RuntimeError as e:
+            cals.append({'id': cid, 'found': False, 'error': str(e)})
+            continue
+        cals.append({'id': cid, 'found': True, 'name': meta.get('summary', ''), 'timeZone': meta.get('timeZone', ''), 'writable': cid == g.get('writeTo')})
+        for ev in meta.get('items', [])[:400]:
+            if ev.get('status') == 'cancelled':
+                continue
+            s, e = ev.get('start', {}), ev.get('end', {})
+            all_day = 'date' in s
+            location = (ev.get('location') or '')[:300]
+            notes = (ev.get('description') or '')[:1500]
+            m = VIDEO_LINK.search(location) or VIDEO_LINK.search(notes) or VIDEO_LINK.search(ev.get('hangoutLink') or '')
+            out.append({'cal': idx, 'uid': ev.get('iCalUID', ''), 'gid': ev.get('id', ''), 'series': ev.get('recurringEventId', ''),
+                        'title': (ev.get('summary') or '(No title)')[:200], 'allDay': all_day,
+                        'start': s.get('date') if all_day else s.get('dateTime', ''), 'end': e.get('date') if all_day else e.get('dateTime', ''),
+                        'location': location, 'notes': notes, 'video': m.group(0) if m else '', 'recurring': bool(ev.get('recurringEventId'))})
+    return {'ok': True, 'events': out, 'calendars': cals}
+
+
+G_RULES = {'daily': 'RRULE:FREQ=DAILY', 'weekdays': 'RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', 'yearly': 'RRULE:FREQ=YEARLY'}
+G_DAY = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU']
+TZ_NAME = re.compile(r'[A-Za-z_]+(/[A-Za-z0-9_+\-]+){0,2}')
+
+
+def g_rule(repeat, first_ymd):
+    d = dt.date.fromisoformat(first_ymd)
+    if repeat == 'weekly':
+        return 'RRULE:FREQ=WEEKLY;BYDAY=' + G_DAY[d.weekday()]
+    if repeat == 'monthly':
+        return 'RRULE:FREQ=MONTHLY;BYMONTHDAY=' + str(d.day)
+    return G_RULES.get(repeat, '')
+
+
+def _times(x, tz):
+    ok_date = lambda v: bool(re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(v)))
+    ok_time = lambda v: bool(re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}', str(v)))
+    if x.get('allDay'):
+        if not ok_date(x.get('start')) or not ok_date(x.get('end')) or x['end'] <= x['start']:
+            return None
+        return {'date': x['start']}, {'date': x['end']}
+    if not ok_time(x.get('start')) or not ok_time(x.get('end')) or x['end'] <= x['start']:
+        return None
+    return {'dateTime': x['start'], 'timeZone': tz}, {'dateTime': x['end'], 'timeZone': tz}
+
+
+def g_find(cal, ev):
+    """The event the dashboard means: the Google IDs it was given, checked against this calendar."""
+    gid, series = str(ev.get('gid') or ''), str(ev.get('series') or '')
+    if not re.fullmatch(r'[\w-]{1,200}', gid):
+        return None, 'This event can’t be changed from here.'
+    q = urllib.parse.quote(cal, safe='')
+    try:
+        cur = g_api('GET', f'/calendars/{q}/events/{gid}')
+    except RuntimeError:
+        return None, 'That event is no longer on the calendar.'
+    if ev.get('scope') == 'series' and series and re.fullmatch(r'[\w-]{1,200}', series):
+        return {'id': series, 'series': True, 'repeating': True}, ''
+    return {'id': gid, 'series': False, 'repeating': bool(cur.get('recurringEventId') or cur.get('recurrence'))}, ''
+
+
+def g_change(op, ev, changes=None):
+    ev, changes = ev or {}, changes or {}
+    cal = str(ev.get('calendarId') or '')
+    if cal.startswith('g:'):
+        cal = cal[2:]
+    if not cal or cal != g.get('writeTo'):
+        return {'ok': False, 'error': 'Events can only be changed on the calendar chosen for new events.'}
+    q = urllib.parse.quote(cal, safe='')
+    if op == 'add':
+        title = str(ev.get('title') or '').strip()[:200]
+        if not title:
+            return {'ok': False, 'error': 'The event needs a title.'}
+        tz = str(ev.get('timeZone') or '') if TZ_NAME.fullmatch(str(ev.get('timeZone') or '')) else current_tz()
+        t = _times(ev, tz)
+        if not t:
+            return {'ok': False, 'error': 'Check the start and end.'}
+        body = {'summary': title, 'location': str(ev.get('location') or '')[:300], 'description': str(ev.get('description') or '')[:4000], 'start': t[0], 'end': t[1]}
+        rule = g_rule(str(ev.get('repeat') or ''), str(ev['start'])[:10])
+        if rule:
+            body['recurrence'] = [rule]
+        made = g_api('POST', f'/calendars/{q}/events', body=body)
+        return {'ok': True, 'id': made.get('id', '')}
+    found, err = g_find(cal, ev)
+    if err:
+        return {'ok': False, 'error': err}
+    if op == 'delete':
+        g_api('DELETE', f'/calendars/{q}/events/{found["id"]}')
+        return {'ok': True, 'deleted': 'series' if found['series'] else 'occurrence' if found['repeating'] else 'event'}
+    if op == 'update':
+        cur = g_api('GET', f'/calendars/{q}/events/{found["id"]}')
+        tz = str(changes.get('timeZone') or '') if TZ_NAME.fullmatch(str(changes.get('timeZone') or '')) else current_tz()
+        if 'title' in changes:
+            title = str(changes.get('title') or '').strip()[:200]
+            if not title:
+                return {'ok': False, 'error': 'The event needs a title.'}
+            cur['summary'] = title
+        if 'location' in changes:
+            cur['location'] = str(changes.get('location') or '')[:300]
+        if 'description' in changes:
+            cur['description'] = str(changes.get('description') or '')[:4000]
+        first = (cur.get('start', {}).get('date') or cur.get('start', {}).get('dateTime', '')[:10])
+        if changes.get('times'):
+            x = changes['times']
+            t = _times(x, tz)
+            if not t:
+                return {'ok': False, 'error': 'Check the start and end.'}
+            if found['series']:     # a whole series keeps its own first day; only the time of day (and length) change
+                span = (dt.date.fromisoformat(x['end'][:10]) - dt.date.fromisoformat(x['start'][:10])).days
+                end_day = (dt.date.fromisoformat(first) + dt.timedelta(days=span)).isoformat()
+                t = ({'date': first}, {'date': end_day}) if x.get('allDay') else (
+                    {'dateTime': first + x['start'][10:], 'timeZone': tz}, {'dateTime': end_day + x['end'][10:], 'timeZone': tz})
+            else:
+                first = x['start'][:10]
+            cur['start'], cur['end'] = t
+        rep = str(changes.get('repeat') or '')
+        if rep and rep != 'keep' and not (found['repeating'] and not found['series']):
+            rule = g_rule(rep, first)
+            if rule:
+                cur['recurrence'] = [rule]
+        for k in ('etag', 'htmlLink', 'created', 'updated', 'creator', 'organizer', 'iCalUID', 'sequence', 'kind', 'id'):
+            cur.pop(k, None)
+        g_api('PUT', f'/calendars/{q}/events/{found["id"]}', body=cur)
+        return {'ok': True, 'updated': 'series' if found['series'] else 'occurrence' if found['repeating'] else 'event'}
+    return {'ok': False, 'error': 'unknown change'}
+
+
+def g_signout():
+    with g_lock:
+        tok = g.get('refresh') or g.get('access')
+        for k in ('refresh', 'access', 'expiry', 'email', 'writeTo'):
+            g.pop(k, None)
+        g_save()
+    if tok:
+        try:
+            _post_form(G_REVOKE, {'token': tok})     # tells Google to forget this screen's access too
+        except Exception:
+            pass
+    g_note['error'] = ''
+    log('signed out of Google')
+    return {'ok': True}
+
+
+def g_erase():
+    g_signout()
+    with g_lock:
+        g.clear()
+        try:
+            os.remove(GOOGLE_FILE)
+        except FileNotFoundError:
+            pass
+
+
+# ---- the To Do list (kit 1.8): kept on this Pi. The dashboard sends the whole list after each change. ----
+TODO_MAX_BYTES = 600_000
+todo_lock = threading.Lock()
+
+
+def todo_read():
+    try:
+        with open(TODO_FILE) as f:
+            return {'ok': True, 'todo': json.load(f)}
+    except FileNotFoundError:
+        return {'ok': True, 'todo': None}
+    except Exception:
+        return {'ok': True, 'todo': None, 'error': 'the saved list couldn’t be read'}
+
+
+def todo_write(data):
+    if not isinstance(data, dict) or not isinstance(data.get('people'), list) or not isinstance(data.get('tasks'), list):
+        return {'ok': False, 'error': 'not a To Do list'}
+    raw = json.dumps(data)
+    if len(raw) > TODO_MAX_BYTES:
+        return {'ok': False, 'error': 'the list is too big'}
+    with todo_lock:
+        tmp = TODO_FILE + '.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(raw)
+        os.replace(tmp, TODO_FILE)
+    return {'ok': True}
+
+
+def todo_erase():
+    with todo_lock:
+        try:
+            os.remove(TODO_FILE)
+        except FileNotFoundError:
+            pass
+
+
 def main():
     os.makedirs(HOME, exist_ok=True)
     load_state()
     load_cals()
     music_load()
+    g_load()
     thermo_load()
     logo_load()
     if '--install-latest' in sys.argv:   # used once by the installer: fetch and check the newest version, then exit
